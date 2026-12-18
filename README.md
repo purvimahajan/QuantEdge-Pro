@@ -1,90 +1,48 @@
-# ◈ quantedge — Derivatives Intelligence Engine
+# QUANT EDGE | Derivatives Research v4.1.3
 
-## Run it
+A compact derivatives research workspace using Streamlit and the original quantitative engine (BSM, binomial, Monte Carlo, Heston, Merton, volatility estimates, sensitivities, strategy, hedging, futures, VaR and walk-forward proxy backtesting).
 
-```bash
-pip install -r requirements.txt
-streamlit run app.py
+## Local preview (Windows / your existing Anaconda environment)
+
+Open **Anaconda PowerShell Prompt**, then:
+
+```powershell
+conda activate quantedge
+cd "C:\path\to\QuantEdge-Pro"
+python -m pip install -r requirements.txt
+python -m streamlit run app.py
 ```
 
-Open the local URL Streamlit prints (usually http://localhost:8501). Press
-Enter (blank) on the one-time email prompt to skip it.
+Substitute the actual path of your local repository. If the previous local app is still running, stop it with Ctrl+C or use `python -m streamlit run app.py --server.port 8502`. No new Conda environment is needed if you already created `quantedge` for v4.0. For other systems use the same pip and Streamlit commands from the project directory. Nothing is pushed to GitHub by running these commands.
 
-## What it does
+## v4.1.3 workspace
 
-### 🔍 Search
-Type a company name OR ticker — including NSE-listed Indian equities (e.g.
-"Reliance", "ICICI Bank", "TCS", or raw tickers like `RELIANCE.NS`). Multiple
-matches show a "Did you mean:" picker.
+- Compact instrument header, exchange/currency/sector where returned, prominent branded masthead, enlarged search and action buttons, left-aligned icon navigation, spaced source/status labels and a first-screen KPI row.
+- Overview: expandable contract and model assumptions, candlestick/line and volume plots before the four working analytical module cards. Chart range controls, watchlist, source monitor and CSV snapshot remain functional.
+- Option chain: v3 NSE expiry discovery and chain retrieval with legacy fallback, existing Yahoo and CBOE fallbacks, premium basis/missing quote handling, calls/puts filter, heatmap for returned premium, model IV, volume and OI where the source supplies them.
+- Volatility: interactive smile, ATM term structure, heatmap and 3D surface from actual returned or explicitly modelled grid points; no extrapolation into missing cells.
+- Portfolio Greeks: same-underlying multi-leg option exposures with signed contracts, per-contract units supplied by the user, model volatility, per-unit BSM Greeks scaled by position size, constant-time/IV spot shock, leg removal and CSV export.
+- Compare: up to six tickers, matched daily history dates, local-currency rebased returns and annualised volatility, daily return correlation and CSV export. This is not FX-adjusted investment performance.
+- History: explicitly save immutable summaries of the current analysis, review within the current session, export/archive CSV and restore an exported archive on demand. Session scoped, not a shared SQLite database or permanent account-level storage; previously bundled database files are unchanged.
+- Report: source-aware paginated PDF research snapshot, detailed Markdown report, styled Excel workbook with pricing, Greeks, underlying risk, stress and backtest sheets.
 
-### 📡 Multi-source data layer
-Yahoo Finance is tried first (broadest coverage + options chains). If it
-fails or returns thin data — common for some NSE tickers — the engine
-automatically falls back to **NSE India's public API** for live quotes,
-historical prices, and option chains, and finally to **Stooq** for
-historical prices as a last resort. The active data source is always shown
-under the ticker header.
+## Data and assumptions
 
-### 📈 Tab 1 — Pricing & Volatility
-Historical / EWMA / GARCH(1,1) volatility, an option priced 3 ways (BSM,
-300-step American binomial tree, 50k-path Monte Carlo) against the live
-market price, and first- **and second-order** Greeks (delta, gamma, vega,
-theta, rho, plus vanna, volga, charm).
+- Underlying quotes use NSE India, Yahoo Finance and existing Stooq fallback. The retrieval timestamp is not an exchange quote timestamp. Data is fetched on demand, not a streaming feed. Historical results may be cached for five minutes.
+- Options: the application tries NSE's expiry discovery and newer web option-chain endpoints (up to six listed expiries), then the legacy NSE endpoint where available; Yahoo and the US CBOE delayed feed remain fallbacks. Public website endpoints are best effort and can be blocked, changed, or rate-limited. The app does not bypass access restrictions.
+- When the providers do not return a usable listed chain, the interface displays a **model scenario**, not a market chain. Dates, strikes and premiums are generated for research only. Market IV, market open interest, market volume, bid/ask and market quote are not asserted; scenario premiums are revalued when risk-free/dividend assumptions change. The heatmap is explicitly labelled a scenario.
+- The benchmark follows **quote currency** (not the company's accounting/reporting currency). INR uses the RBI 91-day Government of India Treasury-bill auction cut-off from its public press release listing. A bundled fallback is the 6.1342% observation from 16 Dec 2026, [RBI press release](https://www.rbi.org.in/scripts/BS_PressReleaseDisplay.aspx?prid=64204), labelled with its date; only observations no older than 45 days are eligible. USD uses a recent Yahoo Finance ^IRX 13-week Treasury-bill yield proxy. These are short-term proxies, not maturity-matched zero curves. Other quote currencies or unavailable/stale references require a manual currency-specific assumption. No silent US-rate substitution.
+- The dividend assumption uses a returned trailing annual cash dividend divided by the quote where the units are suitable. Explicit provider-reported zero is distinct from unavailable information; when unavailable the model assumption of zero is disclosed and editable.
+- Prices and risk estimates are models, not executable quotes. The app uses a contract's implied volatility if it can be solved, so the BSM-vs-quote gap is not independent evidence of mispricing. VaR / expected shortfall use historical underlying returns and configured underlying notional; the multi-leg scenario is not portfolio VaR or realised P&L.
+- Heston is opt-in because calibration can be slow. Historical option IV series are not supplied, so IV rank is not computed. Model-free IV and smile calculations depend on provider quote coverage. The walk-forward backtest is a volatility proxy, not a historical options-trading simulation.
+- For educational and research use only.
 
-### 🌋 Tab 2 — Vol Surface & Forecasting
-- Random Forest ML volatility forecaster (lag-feature based), benchmarked
-  against GARCH with an out-of-sample R²
-- Model-free implied volatility (CBOE VIX-style variance-weighted average
-  across all OTM strikes) vs single-strike ATM implied vol
-- Full 3D implied volatility surface (strike × maturity) across up to 6
-  expiries
-- 2D implied volatility smile for the selected expiry
+## Testing
+```bash
+python -m pip install pytest
+python -m pytest -q tests
+```
+AppTest uses deterministic fixture data only in tests. Tests cover card navigation, retained instrument snapshot, watchlist, chain, 3D surface, comparison, portfolio Greeks, history, report, synthetic data and manual-rate behavior. Source unit tests cover missing dividends, scoped/stale INR benchmarks and parsing exchange rows. These tests do not establish the availability of actual exchange/provider endpoints or rendered visual appearance.
 
-### 🧬 Tab 3 — Advanced Models
-Heston (stochastic volatility, Monte Carlo) and Merton (jump-diffusion,
-Monte Carlo) option pricing, compared against flat-vol BSM — demonstrates
-*why* the volatility smile exists, since BSM's constant-vol assumption
-can't produce it but these models can.
-
-### 🧮 Tab 4 — Strategy Builder
-Pick a preset multi-leg strategy (straddle, strangle, spreads, iron condor,
-butterfly, covered call, protective put, etc.), see the priced legs, an
-interactive payoff-at-expiry diagram with breakevens, and aggregated
-portfolio Greeks (including vanna/volga/charm) across the whole position.
-
-### 🛡️ Tab 5 — Risk & Hedging
-Dynamic delta-hedge simulation (configurable rehedge frequency and
-transaction costs), parametric (delta-normal) and historical-simulation
-VaR/CVaR at your chosen confidence level, and a full-repricing scenario
-stress test (spot ±5%/±10%, vol spike/crush, rate +100bps).
-
-### 📊 Tab 6 — Backtest & Track Record
-- A historical volatility-signal backtest using a variance-swap-style proxy
-  (forecast vol vs subsequently realized vol) with **walk-forward
-  validation** — the signal threshold is calibrated on the first half of
-  history and tested out-of-sample on the second half — reporting Sharpe,
-  Sortino, Calmar, max drawdown, and win rate.
-- A **track record**: every recommendation the engine generates is logged
-  to a local SQLite database (`optika_track_record.db`) so you can look
-  back at past calls.
-
-### 🎯 Tab 7 — Final Recommendation
-Separate, transparent rule-based verdicts for **Options** (implied-vs-
-forecast vol gap, trend, theta decay, moneyness) and **Futures** (cost-of-
-carry contango/backwardation, market mispricing/arbitrage check, trend) —
-each showing exactly which inputs drove the call.
-
-## Known limitations (worth stating explicitly in a write-up)
-
-- Data is "on-demand live" (refreshed each run), not a real-time tick stream
-- Options chains only cover *currently listed* contracts — no historical
-  chains, which is why the backtest uses a price-based volatility proxy
-  instead of real historical option P&L
-- NSE India's API can rate-limit or block requests without a proper browser
-  session; the fallback is best-effort and may occasionally fail — if so,
-  try the Yahoo-native ticker or wait and retry
-- The ML volatility forecaster needs `scikit-learn`; GARCH needs `arch` —
-  both degrade gracefully to simpler estimators if not installed
-- The recommendation engine is intentionally rule-based (not a fitted
-  statistical/ML model) so every input to the verdict is visible and
-  explainable — it is not investment advice
+## Deployment
+Use the existing repository and hosted Streamlit app only after previewing locally. See DEPLOYMENT.md. This version includes the new `qe_market.py` module, which must be copied along with `app.py` and requirements.

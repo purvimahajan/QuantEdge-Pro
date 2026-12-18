@@ -1,17 +1,17 @@
 [theme]
 base = "light"
-primaryColor = "#6366f1"
-backgroundColor = "#ffffff"
-secondaryBackgroundColor = "#f8fafc"
-textColor = "#0f172a"
+primaryColor = "#0D9488"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F1F5F9"
+textColor = "#0F172A"
+font = "sans serif"
 
 [client]
 toolbarMode = "viewer"
-showSidebarNavigation = true
+showSidebarNavigation = false
 
 [server]
 headless = true
-enableCORS = false
 enableXsrfProtection = true
 
 [browser]

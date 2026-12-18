@@ -16,8 +16,8 @@
 import warnings
 warnings.filterwarnings("ignore")
 
-import io, json, math, sqlite3, time, re
-from datetime import datetime, timedelta
+import io, json, math, sqlite3, time, re, html
+from datetime import datetime, timedelta, date
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +31,7 @@ import yfinance as yf
 from scipy.optimize import brentq, minimize
 from scipy.stats import norm
 from scipy.integrate import quad
+from qe_market import currency_from_metadata, dividend_reference, inr_rate_reference, finite_number
 
 try:
     from arch import arch_model
@@ -56,21 +57,13 @@ CURRENCY_SYMBOLS = {
     "CHF":"CHF ","KRW":"₩",
 }
 
-# Institutional color palette (WCAG-AA compliant on dark bg)
+# Restrained, theme-compatible analytical chart palette.
 PALETTE = {
-    "primary":   "#6366f1",   # indigo — brand
-    "secondary": "#22d3ee",   # cyan
-    "success":   "#10b981",   # emerald
-    "warning":   "#f59e0b",   # amber
-    "danger":    "#ef4444",   # red
-    "accent":    "#a78bfa",   # violet
-    "muted":     "#64748b",   # slate
-    "bg":        "#0b0f1a",
-    "surface":   "#151b2b",
-    "border":    "#1f2937",
+    "primary": "#0D9488", "secondary": "#64748b", "success": "#16A34A",
+    "warning": "#D97706", "danger": "#DC2626", "accent": "#2563EB",
+    "muted": "#94A3B8", "bg": "#0F172A", "surface": "#F8FAFC", "border": "#E2E8F0",
 }
-
-PLOTLY_TEMPLATE = "plotly_dark"
+PLOTLY_TEMPLATE = "plotly_white"
 
 POPULAR_TICKERS = [
     ("RELIANCE.NS", "Reliance Industries (RELIANCE.NS) — NSE"),
@@ -175,6 +168,7 @@ init_db()
 # SEARCH
 # =============================================================================
 
+@st.cache_data(ttl=900, show_spinner=False)
 def search_ticker_live(query, max_results=12):
     query = query.strip()
     if not query:
@@ -218,6 +212,13 @@ def search_ticker_live(query, max_results=12):
             add(sym, f"🇺🇸 {name.title()} ({sym})", 60)
 
     has_strong_indian = any(s >= 80 for _, _, s in results)
+
+    # Explicitly typed exchange symbols must remain selectable, even when a
+    # search provider returns only fuzzy matches.
+    if re.fullmatch(r"[A-Za-z0-9^][A-Za-z0-9.=_^-]{0,22}", query):
+        clean = query.upper()
+        if clean not in seen:
+            add(clean, f"{clean} (exact ticker)", 110 if clean == query or any(c in clean for c in ".=^-") else 35)
 
     # Yahoo search — filtered when strong local match exists
     try:
@@ -264,7 +265,7 @@ def _rt_spot_yfinance(ticker):
         fi = yf.Ticker(ticker).fast_info
         p = getattr(fi, "last_price", None) or getattr(fi, "regular_market_price", None)
         if p and p > 0:
-            return float(p), "Yahoo Finance (live)"
+            return float(p), "Yahoo Finance (latest available quote)"
     except Exception:
         pass
     return None, None
@@ -284,7 +285,7 @@ def _rt_spot_nse(ticker):
         if r.status_code == 200:
             p = r.json().get("priceInfo", {}).get("lastPrice")
             if p:
-                return float(p), "NSE India (live)"
+                return float(p), "NSE India (latest available quote)"
     except Exception:
         pass
     return None, None
@@ -305,7 +306,7 @@ def _rt_spot_stooq(ticker):
             if len(lines) >= 2:
                 cols = lines[1].split(",")
                 if len(cols) >= 7 and cols[6] not in ("N/D",""):
-                    return float(cols[6]), "Stooq (live)"
+                    return float(cols[6]), "Stooq (latest available close)"
     except Exception:
         pass
     return None, None
@@ -370,55 +371,61 @@ def get_spot_and_history(ticker, av_key="", td_key=""):
     return spot, hist, src
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def get_risk_free_rate():
+def get_security_metadata(ticker):
     try:
-        irx = yf.Ticker("^IRX").history(period="5d")
-        if not irx.empty:
-            r = float(irx["Close"].iloc[-1]) / 100
-            if 0 < r < 0.25:
-                return r
+        info = yf.Ticker(ticker).info or {}
     except Exception:
-        pass
-    return 0.045
+        info = {}
+    if not info.get("currency"):
+        try:
+            code = yf.Ticker(ticker).fast_info.currency
+            if code:
+                info["currency"] = code
+        except Exception:
+            pass
+    return {"currency": currency_from_metadata(ticker,info),
+            "exchange": info.get("exchange") or ("NSE" if ticker.endswith(".NS") else "BSE" if ticker.endswith(".BO") else None),
+            "sector": info.get("sector"), "name": info.get("shortName"),
+            "dividend_info": {k: info.get(k) for k in ("trailingAnnualDividendRate","dividendYield")}}
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def get_dividend_yield(ticker, spot):
-    try:
-        info = yf.Ticker(ticker).info
-        r = info.get("trailingAnnualDividendRate")
-        if r and spot and r > 0:
-            dy = r / spot
-            if 0 <= dy < 0.5:
-                return dy
-        dy = info.get("dividendYield")
-        if dy is None:
-            return 0.0
-        dy = dy if dy < 1 else dy / 100
-        return dy if dy <= 0.5 else 0.0
-    except Exception:
-        return 0.0
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def get_currency_symbol(ticker):
-    try:
-        code = yf.Ticker(ticker).info.get("currency", "USD")
-        return CURRENCY_SYMBOLS.get(code, code + " ")
-    except Exception:
-        return "$"
+def get_benchmark(currency):
+    # Quote currencies, not a company's reporting currency, determine the benchmark.
+    if currency=="INR":
+        return inr_rate_reference()
+    if currency=="USD":
+        try:
+            irx=yf.Ticker("^IRX").history(period="1mo")
+            series=irx["Close"].dropna()
+            if not series.empty:
+                r=float(series.iloc[-1])/100
+                obs=pd.Timestamp(series.index[-1]).date()
+                if -.05 < r < .30 and 0 <= (date.today()-obs).days <= 45:
+                    return {"rate":r,"currency":"USD","date":obs.isoformat(),
+                            "source":"Yahoo Finance ^IRX, US 13-week Treasury-bill yield proxy",
+                            "url":"https://finance.yahoo.com/quote/%5EIRX/"}
+        except Exception:
+            pass
+    return {"rate":None,"currency":currency,"date":None,
+            "source":f"No verified {currency} short-term government benchmark; manual input required",
+            "url":None}
 
 # =============================================================================
 # OPTIONS
 # =============================================================================
 
 def _standardise_chain(df):
+    df=df.copy()
+    df["strike"]=pd.to_numeric(df.get("strike"),errors="coerce")
+    df=df[df["strike"].notna() & (df["strike"]>0)]
     for c in ["bid","ask","lastPrice","openInterest","volume"]:
         if c not in df.columns:
-            df[c] = 0.0 if c != "openInterest" else 0
-    df["bid"] = pd.to_numeric(df["bid"], errors="coerce").fillna(0)
-    df["ask"] = pd.to_numeric(df["ask"], errors="coerce").fillna(0)
-    df["lastPrice"] = pd.to_numeric(df["lastPrice"], errors="coerce").fillna(0)
-    ba = (df["bid"] > 0) & (df["ask"] > 0)
-    df["mid_price"] = np.where(ba, (df["bid"]+df["ask"])/2, df["lastPrice"])
+            df[c]=np.nan
+        df[c]=pd.to_numeric(df[c],errors="coerce")
+    ba=(df["bid"]>0)&(df["ask"]>0)&(df["ask"]>=df["bid"])
+    last=df["lastPrice"].where(df["lastPrice"]>0)
+    df["mid_price"]=np.where(ba,(df["bid"]+df["ask"])/2,last)
+    df["premium_basis"]=np.where(ba,"Bid/ask midpoint",np.where(last.notna(),"Last traded premium","Unavailable"))
     return df
 
 def _get_nse_session():
@@ -438,72 +445,89 @@ def _get_nse_session():
         pass
     return s
 
+def _nse_expiry(value):
+    for fmt in ("%d-%b-%Y","%Y-%m-%d","%d-%b-%y"):
+        try:
+            return datetime.strptime(str(value),fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+def _parse_nse_chain(data, symbol, requested_expiry=None):
+    records=data.get("records",{}) if isinstance(data,dict) else {}
+    raw=records.get("data",[])
+    underlying=finite_number(records.get("underlyingValue"))
+    rows=[]
+    for item in raw:
+        for key,ot in (("CE","call"),("PE","put")):
+            side=item.get(key) or {}
+            if not side: continue
+            k=finite_number(side.get("strikePrice",item.get("strikePrice")))
+            exp=_nse_expiry(side.get("expiryDate") or item.get("expiryDate") or requested_expiry)
+            returned_symbol=side.get("underlying")
+            if returned_symbol and str(returned_symbol).upper()!=symbol.upper(): continue
+            if not exp or not k or k<=0 or exp<date.today().isoformat(): continue
+            if requested_expiry and exp!=_nse_expiry(requested_expiry): continue
+            if underlying is None:
+                underlying=finite_number(side.get("underlyingValue"))
+            def field(*names):
+                for name in names:
+                    val=finite_number(side.get(name))
+                    if val is not None:return val
+                return np.nan
+            rows.append({"strike":k,"type":ot,"expiry":exp,
+                         "lastPrice":field("lastPrice"),"bid":field("bidprice","bidPrice"),
+                         "ask":field("askPrice","askprice"),"openInterest":field("openInterest"),
+                         "volume":field("totalTradedVolume","volume"),
+                         "impliedVolatility":field("impliedVolatility")/100})
+    if not rows:return {},underlying
+    df=_standardise_chain(pd.DataFrame(rows)).drop_duplicates(["expiry","strike","type"])
+    return {e:g.copy() for e,g in df.groupby("expiry")},underlying
+
 def _options_nse_live(ticker):
-    if not (ticker.endswith(".NS") or ticker in ["^NSEI","^NSEBANK"]):
-        return [], {}, None, None
-    if ticker == "^NSEI":
-        symbol, is_idx = "NIFTY", True
-    elif ticker == "^NSEBANK":
-        symbol, is_idx = "BANKNIFTY", True
-    else:
-        symbol, is_idx = ticker.replace(".NS", ""), False
+    if not (ticker.endswith(".NS") or ticker in ("^NSEI","^NSEBANK")):
+        return [],{},None,None
+    symbol={"^NSEI":"NIFTY","^NSEBANK":"BANKNIFTY"}.get(ticker,ticker.removesuffix(".NS"))
+    is_idx=ticker.startswith("^")
+    session=_get_nse_session()
+    base="https://www.nseindia.com/api/"
+    def retrieve(path,params):
+        try:
+            res=session.get(base+path,params=params,timeout=6)
+            if res.status_code==200:
+                return res.json()
+        except (requests.RequestException,ValueError):
+            pass
+        return {}
     try:
-        s = _get_nse_session()
-        ep = "indices" if is_idx else "equities"
-        url = f"https://www.nseindia.com/api/option-chain-{ep}?symbol={symbol}"
-        data = None
-        for attempt in range(3):
-            try:
-                r = s.get(url, timeout=8)
-                if r.status_code == 200 and r.text.strip():
-                    try:
-                        data = r.json()
-                        break
-                    except Exception:
-                        pass
-                time.sleep(0.5*(attempt+1))
-            except Exception:
-                time.sleep(0.5)
-        if not data:
-            return [], {}, None, None
-        records = data.get("records", {})
-        underlying = records.get("underlyingValue", 0)
-        raw = records.get("data", [])
-        if not raw:
-            return [], {}, None, None
-        rows = []
-        for item in raw:
-            strike = item.get("strikePrice", 0)
-            exp_str = item.get("expiryDate", "")
-            if not exp_str or not strike:
-                continue
-            try:
-                exp = datetime.strptime(exp_str, "%d-%b-%Y").strftime("%Y-%m-%d")
-            except Exception:
-                continue
-            for side, ot in [(item.get("CE"), "call"), (item.get("PE"), "put")]:
-                if not side:
-                    continue
-                rows.append({
-                    "strike": float(strike), "type": ot, "expiry": exp,
-                    "lastPrice": float(side.get("lastPrice", 0) or 0),
-                    "bid": float(side.get("bidprice", 0) or 0),
-                    "ask": float(side.get("askPrice", 0) or 0),
-                    "openInterest": int(side.get("openInterest", 0) or 0),
-                    "volume": int(side.get("totalTradedVolume", 0) or 0),
-                    "impliedVolatility": float(side.get("impliedVolatility", 0) or 0)/100,
-                })
-        if not rows:
-            return [], {}, None, None
-        df = _standardise_chain(pd.DataFrame(rows))
-        expiries = sorted(df["expiry"].dropna().unique().tolist())
-        chains = {e: df[df["expiry"]==e].copy() for e in expiries}
-        return expiries, chains, "NSE India (live)", underlying
+        # Current public web endpoint: discover exchange-listed expiries first.
+        info=retrieve("option-chain-contract-info",{"symbol":symbol})
+        raw_exp=(info.get("expiryDates") or info.get("payload",{}).get("expiryDates")
+                 or info.get("records",{}).get("expiryDates") or [])
+        valid=sorted({(_nse_expiry(e),e) for e in raw_exp if _nse_expiry(e)
+                      and _nse_expiry(e)>=date.today().isoformat()})
+        chains={}; underlying=None
+        # Limit requests, loading up to six listed expiries per retrieval.
+        for _,e in valid[:6]:
+            data=retrieve("option-chain-v3",{"type":"Indices" if is_idx else "Equity","symbol":symbol,"expiry":e})
+            parsed,price=_parse_nse_chain(data,symbol,e)
+            chains.update(parsed)
+            if price is not None and price>0: underlying=price
+        if chains:
+            return sorted(chains),chains,"NSE India (v3 returned chain)",underlying
+        # Legacy endpoint retained as a best-effort fallback, not a guarantee.
+        data=retrieve("option-chain-indices" if is_idx else "option-chain-equities",{"symbol":symbol})
+        chains,underlying=_parse_nse_chain(data,symbol)
+        if chains:
+            return sorted(chains),chains,"NSE India (legacy returned chain)",underlying
     except Exception:
-        return [], {}, None, None
+        pass
+    finally:
+        session.close()
+    return [],{},None,None
 
 def _parse_yahoo_opt(item, opt_type):
-    def gv(x, d=0):
+    def gv(x, d=np.nan):
         if isinstance(x, dict):
             return x.get("raw", d)
         return x if x is not None else d
@@ -573,6 +597,7 @@ def _options_cboe_delayed(ticker):
         if r.status_code != 200:
             return [], {}, None
         raw = r.json().get("data", [])
+        if isinstance(raw,dict): raw=raw.get("options",[])
         if not raw:
             return [], {}, None
         rows = []
@@ -588,15 +613,15 @@ def _options_cboe_delayed(ticker):
                 strike = int(m.group(3)) / 1000
                 exp = f"20{exp_str[:2]}-{exp_str[2:4]}-{exp_str[4:6]}"
                 ot = "call" if pc == "C" else "put"
-                bid = float(item.get("bid",0) or 0)
-                ask = float(item.get("ask",0) or 0)
-                last = float(item.get("last",0) or 0)
+                bid = finite_number(item.get("bid"))
+                ask = finite_number(item.get("ask"))
+                last = finite_number(item.get("last"))
                 rows.append({
                     "strike": strike, "type": ot, "expiry": exp,
                     "lastPrice": last, "bid": bid, "ask": ask,
-                    "openInterest": int(item.get("open_interest",0) or 0),
-                    "volume": int(item.get("volume",0) or 0),
-                    "impliedVolatility": float(item.get("iv",0) or 0) / 100,
+                    "openInterest": finite_number(item.get("open_interest")),
+                    "volume": finite_number(item.get("volume")),
+                    "impliedVolatility": np.nan,
                 })
             except Exception:
                 continue
@@ -623,13 +648,12 @@ def _synthetic_chain(spot, rate, div_yield, vol):
         for K in strikes:
             for ot in ["call","put"]:
                 p = bsm_price(spot, float(K), rate, div_yield, vol, tau, ot)
-                sp = max(p*0.02, 0.01)
                 rows.append({
                     "strike": float(K), "type": ot, "expiry": exp,
-                    "lastPrice": p, "bid": max(0.0, p-sp/2),
-                    "ask": p+sp/2, "mid_price": p,
-                    "openInterest": 0, "volume": 0,
-                    "impliedVolatility": vol, "synthetic": True,
+                    "lastPrice": np.nan, "bid": np.nan,
+                    "ask": np.nan, "mid_price": p,
+                    "openInterest": np.nan, "volume": np.nan,
+                    "impliedVolatility": vol, "synthetic": True, "premium_basis":"BSM scenario (not quote)",
                 })
         chains[exp] = pd.DataFrame(rows)
         expiries.append(exp)
@@ -638,16 +662,15 @@ def _synthetic_chain(spot, rate, div_yield, vol):
 def get_options_data(ticker, polygon_key=""):
     debug = []
     is_indian = ticker.endswith(".NS") or ticker in ["^NSEI","^NSEBANK"]
-    is_us = not is_indian and not any(
-        ticker.upper().endswith(s) for s in [".NS",".BO",".L",".TO",".AX",".HK"])
+    is_us = not is_indian and bool(re.fullmatch(r"[A-Z][A-Z0-9-]{0,7}",ticker.upper()))
 
     if is_indian:
-        debug.append("🇮🇳 Trying NSE India...")
+        debug.append("NSE India: trying expiry discovery + v3, then legacy endpoints")
         exp, chains, src, nse_spot = _options_nse_live(ticker)
         if exp:
             debug.append(f"   ✅ {src}: {len(exp)} expiries")
             return exp, chains, src, False, debug, nse_spot
-        debug.append("   ❌ NSE returned no data")
+        debug.append("NSE returned no usable chain (provider access, listed contract or response availability)")
 
     debug.append("🌐 Trying Yahoo Finance...")
     exp, chains, src = _options_yfinance_robust(ticker)
@@ -840,7 +863,7 @@ def build_vol_surface(chain_dict, S, r, q, opt="call"):
     rows = []
     for exp, chain in chain_dict.items():
         try:
-            T = max((datetime.strptime(exp,"%Y-%m-%d")-datetime.now()).days, 1)/365
+            T = max((date.fromisoformat(exp)-date.today()).days,1)/365
         except Exception:
             continue
         if chain.empty: continue
@@ -860,11 +883,13 @@ def build_vol_surface(chain_dict, S, r, q, opt="call"):
 def calculate_pcr(chain):
     if chain.empty:
         return None, None
-    ci = chain[chain["type"]=="call"]["openInterest"].sum()
-    pi = chain[chain["type"]=="put"]["openInterest"].sum()
-    cv = chain[chain["type"]=="call"]["volume"].sum()
-    pv = chain[chain["type"]=="put"]["volume"].sum()
-    return (pi/ci if ci>0 else None), (pv/cv if cv>0 else None)
+    calls, puts=chain[chain["type"]=="call"],chain[chain["type"]=="put"]
+    def ratio(field):
+        if field not in calls or field not in puts or calls.empty or puts.empty: return None
+        c,p=pd.to_numeric(calls[field],errors="coerce"),pd.to_numeric(puts[field],errors="coerce")
+        if c.isna().any() or p.isna().any() or c.sum()<=0:return None
+        return float(p.sum()/c.sum())
+    return ratio("openInterest"),ratio("volume")
 
 # =============================================================================
 # VOL ESTIMATION
@@ -886,14 +911,14 @@ def ewma_vol(lr, lam=0.94):
 def garch_forecast_vol(lr, horizon=5):
     r = lr.dropna()*100
     if len(r) < 100 or not HAS_ARCH:
-        return ewma_vol(lr)
+        return np.nan
     try:
         fit = arch_model(r, vol="Garch", p=1, q=1, dist="normal").fit(disp="off")
         fc = fit.forecast(horizon=horizon, reindex=False)
         vf = fc.variance.values[-1].mean()
         return float(np.sqrt(vf)/100*np.sqrt(252))
     except Exception:
-        return ewma_vol(lr)
+        return np.nan
 
 def xgboost_vol_forecast(lr, fd=5):
     if not HAS_XGB or len(lr.dropna()) < 120:
@@ -1147,7 +1172,7 @@ def build_professional_report(rd):
     ccy = rd.get("ccy","$"); tkr = rd.get("ticker","N/A")
     S = rd.get("spot",0); r = rd.get("rate",0); q = rd.get("div_yield",0)
     K = rd.get("strike",0); T = rd.get("tau",0); opt = rd.get("option_type","call")
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC")
+    now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     v = rd.get("volatility",{}); pr = rd.get("pricing",{})
     gk = rd.get("greeks",{}); rk = rd.get("risk",{})
     fd = rd.get("futures",{}); bt = rd.get("backtest",{})
@@ -1156,7 +1181,7 @@ def build_professional_report(rd):
     def fv(x, fmt="{:.2%}"):
         return fmt.format(x) if (x is not None and not (isinstance(x,float) and np.isnan(x))) else "N/A"
     def fp(x):
-        return f"{ccy}{x:.4f}" if x else "N/A"
+        return f"{ccy}{x:.4f}" if x is not None and np.isfinite(x) else "N/A"
 
     lines = []
     lines.append("# 📊 QUANT EDGE — INSTITUTIONAL DERIVATIVES ANALYSIS")
@@ -1176,8 +1201,8 @@ def build_professional_report(rd):
     lines.append("")
     lines.append(f"### Key Findings")
     lines.append(f"- **Implied Volatility:** {fv(v.get('iv'))} vs GARCH Forecast: {fv(v.get('garch'))}")
-    lines.append(f"- **Model Price Range:** {fp(pr.get('bsm'))} (BSM) → {fp(pr.get('heston'))} (Heston)")
-    lines.append(f"- **Market Mid:** {fp(pr.get('market'))}")
+    lines.append(f"- **Model premiums:** {fp(pr.get('bsm'))} (BSM) → {fp(pr.get('heston'))} (Heston)")
+    lines.append(f"- **Quoted premium (mid or last):** {fp(pr.get('market'))}")
     lines.append(f"- **Delta:** {gk.get('delta',0):.4f} | **Gamma:** {gk.get('gamma',0):.6f} | "
                   f"**Vega:** {gk.get('vega',0):.4f} | **Theta:** {gk.get('theta',0):.4f}/day")
     if pc is not None:
@@ -1197,8 +1222,8 @@ def build_professional_report(rd):
     lines.append("| Parameter | Value | Notes |")
     lines.append("|-----------|-------|-------|")
     lines.append(f"| Spot Price | {ccy}{S:,.2f} | Live/last available |")
-    lines.append(f"| Risk-Free Rate | {r:.2%} | 13W T-Bill (^IRX) |")
-    lines.append(f"| Dividend Yield | {q:.2%} | Trailing 12M |")
+    lines.append(f"| Risk-Free Rate | {r:.2%} | {rd.get('rate_source','User-adjustable assumption')} |")
+    lines.append(f"| Dividend Yield | {q:.2%} | {rd.get('div_source','User-adjustable assumption')} |")
     lines.append(f"| Net Carry (r-q) | {r-q:+.2%} | {'Contango' if r>q else 'Backwardation'} |")
     lines.append(f"| Time to Expiry | {T*365:.0f} days ({T:.4f} yrs) | |")
     lines.append(f"| Moneyness (K/S) | {K/S:.4f} | "
@@ -1216,11 +1241,11 @@ def build_professional_report(rd):
     lines.append(f"| EWMA (λ=0.94) | {fv(v.get('ewma'))} | Exponentially-weighted moving avg |")
     lines.append(f"| GARCH(1,1) | {fv(v.get('garch'))} | 5-day-ahead conditional forecast |")
     lines.append(f"| XGBoost ML | {fv(v.get('xgb'))} | Gradient boosting on lagged returns |")
-    lines.append(f"| Implied Vol (ATM) | {fv(v.get('iv'))} | BSM-inverted from market price |")
+    lines.append(f"| Selected contract IV | {fv(v.get('iv'))} | BSM-inverted from market price |")
     lines.append(f"| Model-Free IV | {fv(v.get('mfiv'))} | CBOE VIX-style, all strikes |")
     lines.append("")
 
-    if v.get("iv") and v.get("garch"):
+    if all(x is not None and np.isfinite(x) for x in (v.get("iv"),v.get("garch"))) and v["garch"]>0:
         vg = (v["iv"] - v["garch"])/v["garch"]*100
         lines.append(f"**Interpretation:** IV is **{vg:+.1f}%** relative to GARCH forecast.")
         if vg > 15:
@@ -1243,10 +1268,10 @@ def build_professional_report(rd):
     lines.append(f"| **Monte Carlo** | {fp(pr.get('mc'))} ± {pr.get('mc_se',0):.4f} | GBM paths, {pr.get('mc_paths',50000):,} sim | Flexible, path-dependent |")
     lines.append(f"| **Heston Stochastic Vol** | {fp(pr.get('heston'))} | Mean-reverting vol | Captures vol smile |")
     lines.append(f"| **Merton Jump-Diffusion** | {fp(pr.get('merton'))} | GBM + Poisson jumps | Captures tail risk |")
-    lines.append(f"| **Market Mid** | {fp(pr.get('market'))} | Bid/ask midpoint | Actual quoted price |")
+    lines.append(f"| **Quoted premium** | {fp(pr.get('market'))} | Bid/ask midpoint or last | Provider-returned premium |")
     lines.append("")
 
-    if pr.get("market") and pr.get("bsm"):
+    if all(x is not None and np.isfinite(x) for x in (pr.get("market"),pr.get("bsm"))) and pr["bsm"]>0:
         diff = (pr["market"] - pr["bsm"])/pr["bsm"]*100
         lines.append(f"**Market vs BSM Divergence:** {diff:+.2f}%")
         if abs(diff) > 5:
@@ -1279,12 +1304,12 @@ def build_professional_report(rd):
     # Section 5: Risk
     lines.append("## 5️⃣ VALUE-AT-RISK ANALYSIS")
     lines.append("")
-    lines.append(f"**Position Value:** {ccy}{rd.get('pos_val',100000):,} | **Confidence:** {rd.get('var_conf',0.95):.0%} | **Horizon:** 1 day")
+    lines.append(f"**Underlying position notional:** {ccy}{rd.get('pos_val',100000):,} | **Confidence:** {rd.get('var_conf',0.95):.0%} | **Horizon:** 1 day")
     lines.append("")
     lines.append("| Metric | Parametric | Historical Simulation | Interpretation |")
     lines.append("|--------|------------|----------------------|----------------|")
-    lines.append(f"| VaR | {ccy}{rk.get('param_var',0):,.0f} | {ccy}{rk.get('hist_var',0):,.0f} | Max loss expected |")
-    lines.append(f"| CVaR (Expected Shortfall) | {ccy}{rk.get('param_cvar',0):,.0f} | {ccy}{rk.get('hist_cvar',0):,.0f} | Avg loss beyond VaR |")
+    lines.append(f"| VaR | {ccy}{rk.get('param_var',np.nan):,.0f} | {ccy}{rk.get('hist_var',np.nan):,.0f} | Loss quantile, not a maximum |")
+    lines.append(f"| CVaR (Expected Shortfall) | {ccy}{rk.get('param_cvar',np.nan):,.0f} | {ccy}{rk.get('hist_cvar',np.nan):,.0f} | Avg loss beyond VaR |")
     lines.append("")
 
     # Section 6: Stress Test
@@ -1370,6 +1395,81 @@ def build_professional_report(rd):
 
     return "\n".join(lines)
 
+
+def build_snapshot_pdf(snapshot_df, pricing_df, greeks_dict, risk_dict, source, currency):
+    """Create a print-friendly PDF from the same computed snapshot as the dashboard."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
+    from xml.sax.saxutils import escape
+    stream = io.BytesIO()
+    styles = getSampleStyleSheet()
+    styles["Title"].textColor = colors.HexColor("#0F172A")
+    styles["Heading2"].textColor = colors.HexColor("#0D9488")
+    # Core PDF fonts cannot represent the rupee or all provider symbols.
+    symbols = {"₹":"INR ", "€":"EUR ", "£":"GBP ", "¥":"JPY ", "₩":"KRW "}
+    def safe(value):
+        if value is None or (isinstance(value,(float,np.floating)) and not np.isfinite(value)):
+            return "N/A"
+        if isinstance(value,(float,np.floating)):
+            value = f"{value:,.6g}"
+        val = str(value)
+        for char, replacement in symbols.items():
+            val = val.replace(char,replacement)
+        return escape(val.encode("latin-1",errors="replace").decode("latin-1"))
+    def table(items, headers=("Metric","Value")):
+        rows = [[Paragraph(safe(x),styles["Normal"]) for x in headers]]
+        for item in items:
+            rows.append([Paragraph(safe(x),styles["Normal"]) for x in item])
+        t = Table(rows, colWidths=[205,280],repeatRows=1,hAlign="LEFT")
+        t.setStyle(TableStyle([
+            ("BACKGROUND",(0,0),(-1,0),colors.HexColor("#DCEFEA")),
+            ("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#F1F5F9")]),
+            ("VALIGN",(0,0),(-1,-1),"TOP"),("BOTTOMPADDING",(0,0),(-1,-1),5),
+            ("TOPPADDING",(0,0),(-1,-1),5),("LINEBELOW",(0,0),(-1,0),.5,colors.HexColor("#CBD5E1"))
+        ]))
+        return t
+    record=dict(zip(snapshot_df["Metric"],snapshot_df["Value"]))
+    key_fields=["Instrument","Quote currency","Underlying","Latest historical daily return",
+                "Market implied volatility","Historical volatility","Selected expiry","Selected strike","Option type",
+                "BSM premium","Risk-free assumption","Dividend yield assumption"]
+    provenance_fields=["Price source","Options source","Chain type","History source","Retrieved","History through",
+                       "Risk-free provenance","Rate reference date","Dividend provenance"]
+    def display_items(fields):
+        for k in fields:
+            val=record.get(k)
+            if k in ["Latest historical daily return","Market implied volatility","Historical volatility","Risk-free assumption","Dividend yield assumption"] and isinstance(val,(float,np.floating)) and np.isfinite(val):
+                val=f"{val:.2%}"
+            yield k,val
+    elements=[Paragraph("QUANT EDGE | Derivatives research",styles["Title"]),
+              Paragraph(safe(record.get("Instrument","Instrument"))+" | "+safe(record.get("Chain type","")),styles["Heading2"]),
+              table(display_items(key_fields)),Spacer(1,8),Paragraph("Data sources and assumptions",styles["Heading2"]),
+              table(display_items(provenance_fields)),PageBreak(),
+              Paragraph("Valuation and exposure",styles["Title"]),
+              Paragraph("Option pricing per underlying unit ("+safe(currency)+")",styles["Heading2"]),
+              table(pricing_df.itertuples(index=False,name=None),("Model","Premium")),Spacer(1,8),
+              Paragraph("Option Greeks (per unit)",styles["Heading2"]),table(greeks_dict.items()),
+              Paragraph("Underlying risk measures",styles["Heading2"]),table(risk_dict.items()),
+              Spacer(1,10),Paragraph("Research use only. Synthetic option data is not an exchange quote. "
+                "VaR and expected shortfall refer to underlying exposure, not an option portfolio.",styles["Normal"]),
+              PageBreak(),Paragraph("Complete analytical snapshot",styles["Title"]),
+              table(snapshot_df.itertuples(index=False,name=None))]
+    def frame(canvas,doc):
+        canvas.saveState()
+        canvas.setFillColor(colors.HexColor("#0F172A"))
+        canvas.rect(0,A4[1]-9,A4[0],9,fill=1,stroke=0)
+        canvas.setStrokeColor(colors.HexColor("#CBD5E1"))
+        canvas.line(54,34,A4[0]-54,34)
+        canvas.setFont("Helvetica",8)
+        canvas.setFillColor(colors.HexColor("#475569"))
+        canvas.drawString(54,22,"QUANT EDGE | Research snapshot")
+        canvas.drawRightString(A4[0]-54,22,f"Page {doc.page}")
+        canvas.restoreState()
+    SimpleDocTemplate(stream,pagesize=A4,leftMargin=54,rightMargin=54,topMargin=37,bottomMargin=45,
+                      title="QUANT EDGE Derivatives Research",author="QUANT EDGE").build(elements,onFirstPage=frame,onLaterPages=frame)
+    return stream.getvalue()
+
 # =============================================================================
 # PLOTLY STYLE HELPERS
 # =============================================================================
@@ -1397,454 +1497,16 @@ def apply_pro_style(fig, title="", height=400, show_legend=True):
     )
     return fig
 
-# =============================================================================
-# STREAMLIT UI — QUANT EDGE
-# =============================================================================
-
-st.set_page_config(
-    page_title="QUANT EDGE — Derivatives Analytics",
-    layout="wide",
-    page_icon="📊",
-    initial_sidebar_state="expanded",
-)
-
-# Theme-adaptive CSS — follows the device/browser's light or dark mode
-# preference automatically via `prefers-color-scheme`, and also respects
-# Streamlit's own theme variables so it stays correct if the user manually
-# overrides the theme from Settings.
-st.markdown("""
-<style>
-/* ---- Design tokens (dark default) ---- */
-:root {
-    --qe-bg-1: #0b0f1a;
-    --qe-bg-2: #0f1729;
-    --qe-surface-1: #151b2b;
-    --qe-surface-2: #1a2138;
-    --qe-border: #1f2937;
-    --qe-text-heading: #e2e8f0;
-    --qe-text-primary: #f1f5f9;
-    --qe-text-secondary: #94a3b8;
-    --qe-text-muted: #64748b;
-    --qe-accent: #a78bfa;
-    --qe-accent-2: #67e8f9;
-}
-
-/* ---- Light-mode overrides (device/browser preference) ---- */
-@media (prefers-color-scheme: light) {
-    :root {
-        --qe-bg-1: #f8fafc;
-        --qe-bg-2: #eef2f9;
-        --qe-surface-1: #ffffff;
-        --qe-surface-2: #f1f5f9;
-        --qe-border: #e2e8f0;
-        --qe-text-heading: #0f172a;
-        --qe-text-primary: #1e293b;
-        --qe-text-secondary: #475569;
-        --qe-text-muted: #64748b;
-        --qe-accent: #7c3aed;
-        --qe-accent-2: #0891b2;
-    }
-}
-
-/* Global */
-.stApp {
-    background: linear-gradient(180deg, var(--qe-bg-1) 0%, var(--qe-bg-2) 100%);
-}
-.main .block-container {
-    padding-top: 1.2rem; padding-bottom: 2rem; max-width: 1600px;
-}
-
-/* Brand */
-.qe-brand {
-    display: flex; align-items: center; gap: 12px;
-    padding: 0 0 16px 0; border-bottom: 1px solid var(--qe-border); margin-bottom: 16px;
-}
-.qe-logo {
-    font-size: 1.9rem; font-weight: 900; letter-spacing: -0.5px;
-    background: linear-gradient(135deg, #6366f1 0%, #22d3ee 50%, #10b981 100%);
-    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-    line-height: 1;
-}
-.qe-tagline {
-    color: var(--qe-text-muted); font-size: 0.72rem; font-weight: 500;
-    text-transform: uppercase; letter-spacing: 1.5px; margin-top: 4px;
-}
-
-/* Sidebar */
-[data-testid="stSidebar"] {
-    background: linear-gradient(180deg, var(--qe-bg-2) 0%, var(--qe-bg-1) 100%);
-    border-right: 1px solid var(--qe-border);
-}
-[data-testid="stSidebar"] .stMarkdown h3 {
-    color: var(--qe-accent); font-size: 0.75rem; text-transform: uppercase;
-    letter-spacing: 1.5px; font-weight: 700; margin-top: 20px; margin-bottom: 8px;
-    border-left: 3px solid #6366f1; padding-left: 8px;
-}
-
-/* Ensure the sidebar open/close control is always visible, including on
-   mobile where the sidebar starts collapsed behind a hamburger icon. */
-[data-testid="collapsedControl"], [data-testid="stSidebarCollapsedControl"] {
-    visibility: visible !important;
-    display: flex !important;
-}
-
-/* Metrics */
-[data-testid="stMetric"] {
-    background: linear-gradient(135deg, var(--qe-surface-1) 0%, var(--qe-surface-2) 100%);
-    padding: 14px 16px; border-radius: 10px;
-    border: 1px solid var(--qe-border);
-    box-shadow: 0 1px 3px rgba(0,0,0,0.15);
-    transition: transform 0.2s, border-color 0.2s;
-}
-[data-testid="stMetric"]:hover {
-    transform: translateY(-2px); border-color: #6366f1;
-}
-[data-testid="stMetricLabel"] {
-    color: var(--qe-text-secondary) !important; font-size: 0.7rem !important;
-    text-transform: uppercase; letter-spacing: 0.8px; font-weight: 600;
-}
-[data-testid="stMetricValue"] {
-    color: var(--qe-text-primary) !important; font-size: 1.35rem !important; font-weight: 700 !important;
-}
-[data-testid="stMetricDelta"] { font-size: 0.75rem !important; font-weight: 600; }
-
-/* Buttons */
-.stButton > button {
-    background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
-    border: none; color: white; font-weight: 600;
-    padding: 10px 24px; border-radius: 8px;
-    box-shadow: 0 4px 12px rgba(99,102,241,0.3);
-    transition: all 0.2s;
-}
-.stButton > button:hover {
-    transform: translateY(-1px);
-    box-shadow: 0 6px 16px rgba(99,102,241,0.5);
-}
-
-/* Section headers */
-.qe-section {
-    background: linear-gradient(90deg, rgba(99,102,241,0.15) 0%, transparent 100%);
-    border-left: 4px solid #6366f1; padding: 12px 16px;
-    margin: 16px 0 12px 0; border-radius: 4px;
-    font-weight: 700; font-size: 1.1rem; color: var(--qe-text-heading);
-}
-
-/* Cards (feature tiles, signal cards, etc.) */
-.qe-card {
-    background: linear-gradient(135deg, var(--qe-surface-1), var(--qe-surface-2));
-    border: 1px solid var(--qe-border);
-    border-radius: 12px;
-}
-.qe-card-title { color: var(--qe-accent); }
-.qe-card-title-cyan { color: var(--qe-accent-2); }
-.qe-card-body { color: var(--qe-text-secondary); }
-.qe-card-heading { color: var(--qe-text-primary); }
-
-/* Badges */
-.qe-badge {
-    display: inline-flex; align-items: center; gap: 4px;
-    padding: 3px 10px; border-radius: 12px; font-size: 0.7rem;
-    font-weight: 600; margin: 2px 4px 2px 0;
-}
-.badge-live { background: rgba(16,185,129,0.15); color: #059669; border: 1px solid #10b981; }
-.badge-delayed { background: rgba(245,158,11,0.15); color: #b45309; border: 1px solid #f59e0b; }
-.badge-nse { background: rgba(249,115,22,0.15); color: #c2410c; border: 1px solid #f97316; }
-.badge-synth { background: rgba(107,114,128,0.15); color: var(--qe-text-secondary); border: 1px solid #6b7280; }
-@media (prefers-color-scheme: dark) {
-    .badge-live { color: #6ee7b7; }
-    .badge-delayed { color: #fcd34d; }
-    .badge-nse { color: #fdba74; }
-}
-
-/* Dataframe */
-[data-testid="stDataFrame"] {
-    border: 1px solid var(--qe-border); border-radius: 8px; overflow: hidden;
-}
-
-/* Radio (nav) */
-[data-testid="stSidebar"] [role="radiogroup"] label {
-    background: rgba(148,163,184,0.08); border: 1px solid var(--qe-border);
-    padding: 10px 14px; border-radius: 8px; margin: 3px 0;
-    transition: all 0.15s; width: 100%;
-}
-[data-testid="stSidebar"] [role="radiogroup"] label:hover {
-    background: rgba(99,102,241,0.1); border-color: #6366f1;
-}
-[data-testid="stSidebar"] [role="radiogroup"] label[data-checked="true"] {
-    background: linear-gradient(90deg, rgba(99,102,241,0.3), rgba(99,102,241,0.05));
-    border-color: #6366f1; box-shadow: 0 0 0 1px #6366f1;
-}
-
-/* Input */
-.stTextInput input, .stNumberInput input, .stSelectbox > div > div {
-    background: var(--qe-surface-1) !important;
-    border: 1px solid var(--qe-border) !important;
-    color: var(--qe-text-primary) !important;
-}
-
-/* Info/warning boxes */
-.stAlert {
-    background: var(--qe-surface-1) !important;
-    border: 1px solid var(--qe-border) !important;
-    border-left: 4px solid #6366f1 !important;
-}
-
-/* Divider */
-hr { border-color: var(--qe-border) !important; margin: 20px 0 !important; }
-
-/* Hide Streamlit branding chrome (menu + footer) without hiding the
-   header bar itself, since the header holds the sidebar toggle that
-   mobile/narrow-viewport users need to open the left navigation panel. */
-#MainMenu { visibility: hidden; }
-footer { visibility: hidden; }
-
-/* Hide the "Manage app" / Deploy button and related toolbar actions
-   (Streamlit Cloud viewer chrome) without touching the sidebar toggle. */
-.stAppDeployButton, .stDeployButton { display: none !important; }
-[data-testid="stToolbarActions"] { display: none !important; }
-[data-testid="stStatusWidget"] { display: none !important; }
-</style>
-""", unsafe_allow_html=True)
-
-# =============================================================================
-# BRAND HEADER (main area)
-# =============================================================================
-
-st.markdown("""
-<div class="qe-brand">
-  <div>
-    <div class="qe-logo">📊 QUANT EDGE</div>
-    <div class="qe-tagline">Institutional Derivatives Analytics · Real-Time Multi-Source</div>
-  </div>
-</div>
-""", unsafe_allow_html=True)
-
-# =============================================================================
-# SIDEBAR — Brand, Navigation, Search, Config
-# =============================================================================
-
-with st.sidebar:
-    # Brand
-    st.markdown("""
-    <div style="text-align:center; padding: 8px 0 16px 0;
-                 border-bottom: 1px solid var(--qe-border); margin-bottom: 12px;">
-      <div style="font-size: 1.6rem; font-weight: 900; letter-spacing: -0.5px;
-                   background: linear-gradient(135deg, #6366f1, #22d3ee, #10b981);
-                   -webkit-background-clip: text; -webkit-text-fill-color: transparent;">
-        📊 QUANT EDGE
-      </div>
-      <div style="color: var(--qe-text-muted); font-size: 0.65rem; text-transform: uppercase;
-                   letter-spacing: 1.2px; margin-top: 4px;">
-        DERIVATIVES ANALYTICS
-      </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    # Search
-    st.markdown("### 🔍 Instrument")
-    raw_query = st.text_input(
-        "Search", value="",
-        placeholder="Reliance, TCS, AAPL, ^NSEI...",
-        key="main_search", label_visibility="collapsed").strip()
-
-    ticker_input = None
-    if raw_query:
-        candidates = search_ticker_live(raw_query)
-        if candidates:
-            labels = [c[1] for c in candidates]
-            symbols = [c[0] for c in candidates]
-            chosen = st.selectbox("Match:", labels, index=0,
-                                    key="ticker_select", label_visibility="collapsed")
-            ticker_input = symbols[labels.index(chosen)]
-    else:
-        pop_labels = [p[1] for p in POPULAR_TICKERS]
-        pop_symbols = [p[0] for p in POPULAR_TICKERS]
-        chosen_pop = st.selectbox("Quick pick:", pop_labels, index=0,
-                                    key="popular_select", label_visibility="collapsed")
-        ticker_input = pop_symbols[pop_labels.index(chosen_pop)]
-
-    run_btn = st.button("▶  ANALYSE", type="primary", use_container_width=True)
-
-    st.markdown("---")
-
-    # Navigation — the requested left-panel nav
-    st.markdown("### 🧭 Navigation")
-    section = st.radio(
-        "Section", [
-            "🎯 Overview",
-            "📊 Pricing & Volatility",
-            "🏛️ Greeks",
-            "🌐 Volatility Surface",
-            "🔮 Forecasting",
-            "🎨 Strategies",
-            "🛡️ Hedging",
-            "📦 Futures",
-            "⚠️ Risk",
-            "🔁 Backtest",
-            "📋 Report",
-        ],
-        label_visibility="collapsed",
-        key="nav_section",
-    )
-
-    st.markdown("---")
-
-    # Configuration
-    st.markdown("### ⚙️ Configuration")
-    n_mc = st.select_slider("Monte Carlo paths",
-                              [10_000,25_000,50_000,100_000], value=50_000)
-    bsteps = st.select_slider("Binomial tree steps",
-                                [100,200,300,500], value=200)
-    var_conf = st.slider("VaR confidence level", 0.90, 0.99, 0.95, 0.01)
-    pos_val = st.number_input("Position notional", 10_000, 10_000_000, 100_000, 10_000)
-    rehedge_n = st.slider("Rehedge every N steps", 1, 10, 1)
-    hedge_cost = st.slider("Transaction cost (bps)", 0, 50, 5)
-
-    with st.expander("Advanced models"):
-        heston_on = st.checkbox("Heston stochastic vol", value=True)
-        merton_on = st.checkbox("Merton jump-diffusion", value=True)
-        xgb_on = st.checkbox("XGBoost vol forecast", value=True)
-        surf_exp = st.slider("Expiries for vol surface", 1, 8, 3)
-
-    with st.expander("🔑 API Keys (optional)"):
-        polygon_key = st.text_input("Polygon.io", value="", type="password")
-        av_key = st.text_input("Alpha Vantage", value="", type="password")
-        td_key = st.text_input("Twelve Data", value="", type="password")
-
-    with st.expander("🔧 Debug"):
-        show_debug = st.checkbox("Show data source log", value=False)
-
-    st.markdown("---")
-    st.caption("💡 QUANT EDGE v3.0")
-
-# =============================================================================
-# MAIN — Run analysis
-# =============================================================================
-
-if not (run_btn or raw_query) or not ticker_input:
-    # Landing
-    st.markdown("""
-    <div style="text-align: center; padding: 60px 20px;">
-      <div style="font-size: 4rem; margin-bottom: 20px;">📊</div>
-      <h2 style="color: var(--qe-text-heading); font-weight: 700;">Welcome to QUANT EDGE</h2>
-      <p style="color: var(--qe-text-secondary); font-size: 1.05rem; max-width: 600px; margin: 20px auto;">
-        Institutional-grade derivatives analytics with real-time multi-source data,
-        advanced pricing models, and comprehensive risk analysis.
-      </p>
-    </div>
-    """, unsafe_allow_html=True)
-
-    c1, c2, c3, c4 = st.columns(4)
-    for col, (icon, title, desc) in zip([c1,c2,c3,c4], [
-        ("🌐", "Multi-Source", "NSE India · Yahoo · CBOE · Stooq · Polygon"),
-        ("💎", "5 Pricing Models", "BSM · Binomial · Monte Carlo · Heston · Merton"),
-        ("📈", "Advanced Vol", "Historical · EWMA · GARCH · XGBoost · Model-Free"),
-        ("🛡️", "Full Risk Suite", "Greeks · VaR/CVaR · Stress · Backtest"),
-    ]):
-        col.markdown(f"""
-        <div class="qe-card" style="padding: 24px 20px; text-align: center; height: 160px;">
-          <div style="font-size: 2.2rem; margin-bottom: 8px;">{icon}</div>
-          <div class="qe-card-title" style="font-weight: 700; font-size: 0.95rem;
-                       margin-bottom: 8px;">{title}</div>
-          <div class="qe-card-body" style="font-size: 0.78rem;">{desc}</div>
-        </div>
-        """, unsafe_allow_html=True)
-
-    st.markdown("<br>", unsafe_allow_html=True)
-    st.info("👈 **Search an instrument** in the left sidebar and click **▶ ANALYSE** to begin.")
-    st.stop()
-
-# ── Load data ──────────────────────────────────────────────────────────────
-with st.spinner(f"Loading {ticker_input}..."):
-    spot_h, hist, hist_src = get_spot_and_history(ticker_input, av_key, td_key)
-
-if spot_h is None or hist is None:
-    st.error(f"❌ No data available for **{ticker_input}**. Try a different instrument.")
-    st.stop()
-
-rt_spot, rt_src = get_realtime_spot(ticker_input, polygon_key, av_key, td_key)
-spot = rt_spot if rt_spot else spot_h
-rt_src = rt_src if rt_spot else f"{hist_src} (last close)"
-
-rate = get_risk_free_rate()
-div_yield = get_dividend_yield(ticker_input, spot)
-ccy = get_currency_symbol(ticker_input)
-
-with st.spinner("Fetching options chain..."):
-    exps_all, chains_all, opt_src, is_synth, debug_log, nse_spot = \
-        get_options_data(ticker_input, polygon_key)
-
-if nse_spot and nse_spot > 0:
-    spot = float(nse_spot)
-    rt_src = "NSE India (option chain)"
-
-if is_synth or exps_all is None:
-    hv_pre = historical_vol(hist["log_return"])
-    exps_all, chains_all = _synthetic_chain(spot, rate, div_yield, hv_pre or 0.25)
-    opt_src = "Synthetic (BSM)"
-    is_synth = True
-
-# ── Top data strip ─────────────────────────────────────────────────────────
-top_c1, top_c2, top_c3, top_c4, top_c5, top_c6 = st.columns([1.5, 1, 1, 1, 1, 1.5])
-top_c1.metric("Spot", f"{ccy}{spot:,.2f}")
-top_c2.metric("Risk-Free", f"{rate:.2%}")
-top_c3.metric("Div Yield", f"{div_yield:.2%}")
-top_c4.metric("Expiries", len(exps_all))
-top_c5.metric("History", f"{len(hist)}d")
-top_c6.metric("Updated", datetime.now().strftime("%H:%M:%S"))
-
-# Source badges
-rt_badge = "badge-nse" if "NSE" in rt_src else ("badge-live" if rt_spot else "badge-delayed")
-opt_badge = ("badge-nse" if "NSE" in opt_src
-             else "badge-synth" if is_synth else "badge-live")
-st.markdown(f"""
-<div style="margin: 8px 0 12px 0;">
-  <span class="qe-badge {rt_badge}">📡 Price · {rt_src}</span>
-  <span class="qe-badge {opt_badge}">📋 Options · {opt_src}</span>
-  <span class="qe-badge badge-live">💱 {ccy}{ticker_input}</span>
-</div>
-""", unsafe_allow_html=True)
-
-if show_debug and debug_log:
-    with st.expander("🔧 Data Source Log", expanded=False):
-        for line in debug_log:
-            st.text(line)
-
-if is_synth:
-    st.warning("⚠️ **Synthetic chain in use.** For real options data try: "
-                "RELIANCE.NS, TCS.NS, ^NSEI (NSE); AAPL, MSFT, SPY, TSLA (US).")
-
-# ── Contract selectors ─────────────────────────────────────────────────────
-sc1, sc2, sc3 = st.columns(3)
-with sc1:
-    expiry = st.selectbox("📅 Expiry", exps_all, index=min(2, len(exps_all)-1))
-chain = chains_all.get(expiry, pd.DataFrame())
-strikes = sorted(chain["strike"].unique().tolist()) if not chain.empty else []
-def_idx = min(range(len(strikes)), key=lambda i: abs(strikes[i]-spot)) if strikes else 0
-with sc2:
-    strike = float(st.selectbox("💵 Strike", strikes, index=def_idx)
-                    if strikes else st.number_input("Strike", value=float(spot)))
-with sc3:
-    option_type = st.selectbox("📝 Type", ["call", "put"])
-
-tau = max((datetime.strptime(expiry,"%Y-%m-%d")-datetime.now()).days, 1) / 365
-pc_col = "mid_price" if (not chain.empty and "mid_price" in chain.columns) else "lastPrice"
-if not chain.empty:
-    rs = chain[(chain["strike"]==strike) & (chain["type"]==option_type)]
-    market_price = (float(rs[pc_col].iloc[0])
-                     if (not rs.empty and pc_col in rs.columns
-                         and not pd.isna(rs[pc_col].iloc[0])) else np.nan)
-else:
-    market_price = np.nan
-
-# ── Compute all metrics ─────────────────────────────────────────────────────
-with st.spinner("Computing analytics..."):
+@st.cache_data(ttl=900, show_spinner=False, max_entries=32)
+def compute_contract(hist, chain, market_price, spot, strike, rate, div_yield, tau,
+                     option_type, pc_col, xgb_on, n_mc, bsteps, heston_on, merton_on,
+                     var_conf, pos_val):
     h_vol = historical_vol(hist["log_return"])
     e_vol = ewma_vol(hist["log_return"])
     g_vol = garch_forecast_vol(hist["log_return"])
     x_vol = xgboost_vol_forecast(hist["log_return"]) if xgb_on else np.nan
     iv = implied_vol(market_price, spot, strike, rate, div_yield, tau, option_type)
-    vol_fp = iv if not np.isnan(iv) else (g_vol if not np.isnan(g_vol) else (h_vol or 0.25))
+    vol_fp = next((v for v in (iv, g_vol, h_vol, e_vol) if np.isfinite(v) and v > 0), 0.25)
     mfiv = model_free_iv(chain, spot, rate, tau) if not chain.empty else np.nan
     pcr_oi, pcr_vol = calculate_pcr(chain) if not chain.empty else (None, None)
 
@@ -1875,6 +1537,7 @@ with st.spinner("Computing analytics..."):
                                     opt=option_type) if merton_on else np.nan)
 
     greeks = bsm_greeks(spot, strike, rate, div_yield, vol_fp, tau, option_type)
+    hist = hist.copy()
     hist["ma50"] = hist["Close"].rolling(50).mean()
     hist["ma200"] = hist["Close"].rolling(200).mean()
     lma = hist.dropna(subset=["ma50","ma200"])
@@ -1883,75 +1546,828 @@ with st.spinner("Computing analytics..."):
     var_dict = calculate_var_cvar(hist["log_return"], var_conf, 1, pos_val)
     fwd = theoretical_forward_price(spot, rate, div_yield, tau)
 
-st.markdown("---")
+    return (h_vol, e_vol, g_vol, x_vol, iv, vol_fp, mfiv, pcr_oi, pcr_vol, bsm_p, binom_p, mc_p, mc_err, heston_p, h_params, merton_p, greeks, hist, trend, var_dict, fwd)
+
+# =============================================================================
+# STREAMLIT WORKSPACE
+# =============================================================================
+
+st.set_page_config(
+    page_title="QUANT EDGE | Derivatives Research",
+    layout="wide",
+    page_icon=":material/monitoring:",
+    initial_sidebar_state="expanded",
+)
+
+# CSS uses Streamlit's theme variables so its standard Settings light/dark
+# selector controls native inputs, charts, backgrounds and text consistently.
+st.markdown("""
+<style>
+:root {
+    --qe-border: rgba(128,145,164,.25);
+    --qe-surface-1: transparent;
+    --qe-surface-2: transparent;
+    --qe-text-primary: inherit;
+    --qe-text-heading: inherit;
+    --qe-text-secondary: inherit;
+    --qe-text-muted: inherit;
+    --qe-accent: #0d9488;
+    --qe-accent-2: #0d9488;
+}
+
+[data-testid="stMainBlockContainer"], .main .block-container {
+    /* Leave the fixed Streamlit toolbar clear at standard and increased zoom. */
+    padding: 5rem 1.65rem 1.8rem!important; max-width: 1780px;
+}
+[data-testid="stSidebar"] {
+    border-right: 1px solid var(--qe-border);
+    min-width: 224px;
+    max-width: 224px;
+}
+[data-testid="stSidebar"][aria-expanded="false"] { min-width: 0; }
+
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: .12rem; }
+[data-testid="stSidebarUserContent"] {padding-top:.55rem!important;}
+/* Keep the icon and label aligned from a common left edge.
+   Native Streamlit button styles can otherwise centre the whole icon/label pair. */
+[data-testid="stSidebar"] .st-key-qe_navigation [data-testid="stButton"] button {
+    display:flex!important;
+    justify-content:flex-start!important;
+    align-items:center!important;
+    text-align:left!important;
+    gap:.58rem!important;
+    width:100%!important;
+    padding-left:.66rem!important;
+    padding-right:.48rem!important;
+}
+[data-testid="stSidebar"] .st-key-qe_navigation [data-testid="stButton"] button > div {
+    justify-content:flex-start!important;
+    text-align:left!important;
+}
+[data-testid="stSidebar"] .st-key-qe_navigation button [data-testid="stMarkdownContainer"] {
+    flex:1 1 auto!important;
+    width:auto!important;
+    min-width:0;
+    text-align:left!important;
+}
+[data-testid="stSidebar"] .st-key-qe_navigation button p {
+    text-align:left!important;
+    margin:0!important;
+}
+[data-testid="stSidebar"] .st-key-qe_navigation button [data-testid="stIconMaterial"] {
+    flex:0 0 1.12rem!important;
+    width:1.12rem!important;
+    text-align:center!important;
+}
+[data-testid="stSidebar"] .st-key-qe_navigation h3 {
+    text-align:left!important;
+    justify-content:flex-start!important;
+}
+
+[data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] {gap:.8rem!important;}
+[data-testid="stMainBlockContainer"] h2 {font-size:1.18rem;padding:.15rem 0;}
+[data-testid="stMainBlockContainer"] h3 {font-size:1rem;padding:.12rem 0;}
+[data-testid="stMainBlockContainer"] [data-testid="stButton"] button {min-height:2rem;padding:.28rem .65rem;}
+/* Brand masthead: the workspace retains its native light/dark theme. */
+.qe-masthead {
+    box-sizing:border-box;
+    width:100%;
+    padding:.30rem 0 1.05rem;
+    margin:0 0 .25rem;
+    border-bottom:1px solid var(--qe-border);
+}
+.qe-masthead h1 {
+    display:block!important;
+    font-family:inherit;
+    font-size:clamp(2rem, 3.5vw, 3.3rem)!important;
+    line-height:1.16!important;
+    font-weight:820!important;
+    letter-spacing:-.045em;
+    padding:0!important;
+    margin:0!important;
+    text-align:left;
+    overflow-wrap:anywhere;
+}
+.qe-masthead .qe-brand-accent {
+    color:var(--qe-accent);
+}
+.qe-masthead .qe-brand-subtitle {
+    display:block;
+    line-height:1.5;
+    font-size:clamp(.82rem,1.25vw,1.02rem);
+    font-weight:450;
+    opacity:.76;
+    padding-top:.42rem;
+    margin:0;
+    text-align:left;
+}
+/* Give the primary search workflow its own comfortable control size. */
+.st-key-qe_search {
+    margin-bottom:.4rem;
+}
+.st-key-qe_search [data-testid="stTextInput"] [data-baseweb="input"],
+.st-key-qe_search [data-testid="stTextInput"] input,
+.st-key-qe_search [data-testid="stSelectbox"] [data-baseweb="select"] > div {
+    min-height:3rem!important;
+    font-size:1rem!important;
+    border-radius:8px;
+}
+.st-key-qe_search [data-testid="stButton"] button {
+    min-height:3rem!important;
+    font-size:.98rem!important;
+    font-weight:650!important;
+    padding:.6rem 1rem!important;
+    border-radius:8px;
+}
+.st-key-qe_search [data-testid="stWidgetLabel"] p {
+    font-size:.82rem;
+    font-weight:600;
+}
+
+.qe-instrument-block {
+    display:block; box-sizing:border-box;
+    padding:.35rem 0 .40rem;
+    min-width:0;
+}
+.qe-instrument {
+    display:block; font-size:1.48rem; font-weight:740;
+    letter-spacing:-.025em; line-height:1.28;
+    padding:0; margin:0;
+    overflow-wrap:anywhere;
+}
+.qe-meta {
+    display:block; font-size:.78rem; opacity:.72;
+    margin:0; padding:.35rem 0 .30rem;
+    line-height:1.55;
+    overflow-wrap:anywhere;
+}
+.qe-status-row {
+    display:flex; align-items:flex-start;
+    gap:.45rem; flex-wrap:wrap;
+    box-sizing:border-box; font-size:.74rem;
+    line-height:1.40; margin:0;
+    padding:.5rem 0 .85rem;
+}
+.qe-status {
+    display:inline-flex; align-items:center;
+    box-sizing:border-box; min-height:1.9rem;
+    padding:.30rem .55rem; line-height:1.35;
+    border:1px solid var(--qe-border); border-radius:5px; font-weight:550;
+    max-width:100%; overflow-wrap:anywhere;
+}
+.st-key-qe_instrument_header {
+    padding-bottom:.3rem;
+}
+.qe-status-warn {color:#b45309;background:rgba(217,119,6,.09);border-color:rgba(217,119,6,.30);}
+.qe-status-ok {color:#0d9488;background:rgba(13,148,136,.07);border-color:rgba(13,148,136,.25);}
+.qe-section {margin-top:.25rem;}
+
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h3 {
+    font-size: .68rem; font-weight: 700; letter-spacing: .09em;
+    text-transform: uppercase; color: var(--qe-text-muted); padding-top: .5rem;
+}
+[data-testid="stSidebar"] [data-testid="stButton"] button {
+    justify-content: flex-start; text-align: left; min-height: 2rem;
+    padding: .25rem .52rem; font-weight: 550; font-size: .85rem;
+    box-shadow: none; border-radius: 6px;
+}
+[data-testid="stSidebar"] [data-testid="stButton"] button[kind="secondary"] {
+    background: transparent; border: 1px solid transparent;
+}
+[data-testid="stSidebar"] [data-testid="stButton"] button[kind="secondary"]:hover {
+    background: rgba(128,145,164,.10); border-color: var(--qe-border);
+}
+.qe-logo {font-size:1.18rem; font-weight: 800; letter-spacing: .035em; line-height:1.2;}
+.qe-logo-mark {display:inline-block; color:#0d9488; font-size:1.3rem; margin-right:.32rem;}
+.qe-tagline {font-size:.70rem; color:var(--qe-text-muted); margin:.25rem 0 .65rem;}
+.qe-section {font-size:1.3rem; font-weight:700; padding:.65rem 0 .4rem;
+    border-bottom:1px solid var(--qe-border); margin-bottom:.75rem}
+.qe-card {border:1px solid var(--qe-border);border-radius:8px;background:var(--qe-surface-1);}
+.qe-card-title,.qe-card-title-cyan {color:var(--qe-accent);}
+.qe-card-body {color:var(--qe-text-secondary);}
+.qe-card-heading {color:var(--qe-text-heading);}
+.qe-module-line {display:flex; align-items:flex-start; justify-content:space-between;gap:.6rem;font-size:.72rem;padding:.24rem 0;border-bottom:1px solid var(--qe-border);}
+.qe-module-label {opacity:.75;min-width:0;flex:1;}
+.qe-module-value {font-weight:650;font-variant-numeric:tabular-nums;text-align:right;max-width:58%;overflow-wrap:anywhere;}
+
+[data-testid="stMetric"] {
+    border:1px solid var(--qe-border); border-radius:8px;
+    padding:.48rem .63rem; background:var(--qe-surface-1);
+}
+[data-testid="stMetricLabel"] {font-size:.73rem;font-weight:600;color:var(--qe-text-secondary);}
+[data-testid="stMetricValue"] {font-size:1.28rem;font-variant-numeric:tabular-nums;font-weight:650;}
+[data-testid="stMetricDelta"] {font-size:.76rem;}
+[data-testid="stVerticalBlockBorderWrapper"] {border-radius:8px;}
+.stButton > button, .stDownloadButton > button {border-radius:6px;box-shadow:none;}
+[data-testid="stDataFrame"] {border-radius:6px;overflow:hidden;}
+hr {margin:.8rem 0!important; border-color:var(--qe-border)!important;}
+[data-testid="stAppDeployButton"], .stAppDeployButton, .stDeployButton {display:none!important;}
+footer {visibility:hidden;}
+@media(max-width:800px) {
+    [data-testid="stMainBlockContainer"], .main .block-container {padding:5rem .85rem 1.5rem!important;}
+    [data-testid="stSidebar"] {min-width:220px;max-width:250px;}
+}
+</style>
+""", unsafe_allow_html=True)
+
+NAV_GROUPS = {
+    "Workspace": ["Overview", "Data Monitor", "Option Chain", "Compare", "History"],
+    "Analytics": ["Pricing & Volatility", "Greeks", "Portfolio Greeks", "Volatility Surface", "Forecasting"],
+    "Research": ["Strategies", "Hedging", "Futures", "Risk", "Backtest", "Report"],
+}
+NAV_ICONS={"Overview":"dashboard","Data Monitor":"database","Option Chain":"table_chart","Compare":"compare_arrows","History":"history",
+           "Pricing & Volatility":"calculate","Greeks":"functions","Portfolio Greeks":"account_balance_wallet",
+           "Volatility Surface":"grid_on","Forecasting":"trending_up","Strategies":"schema","Hedging":"shield",
+           "Futures":"swap_horiz","Risk":"monitor_heart","Backtest":"query_stats","Report":"description"}
+if "qe_history" not in st.session_state: st.session_state.qe_history=[]
+if "qe_compare" not in st.session_state: st.session_state.qe_compare={}
+if "qe_portfolios" not in st.session_state: st.session_state.qe_portfolios={}
+if "qe_section" not in st.session_state:
+    st.session_state.qe_section = "Overview"
+if "qe_watchlist" not in st.session_state:
+    st.session_state.qe_watchlist = []
+if "qe_snapshot" not in st.session_state:
+    st.session_state.qe_snapshot = None
+
+def go_to(page):
+    st.session_state.qe_section = page
+
+def queue_load(symbol, label=None):
+    st.session_state.qe_load_request = (symbol, label or symbol)
+    st.session_state.qe_section = "Overview"
+
+def queue_refresh(symbol, label):
+    st.session_state.qe_load_request = (symbol, label)
+
+def toggle_watch(symbol, label):
+    current = list(st.session_state.qe_watchlist)
+    if any(sym == symbol for sym, _ in current):
+        current = [(sym, name) for sym, name in current if sym != symbol]
+    else:
+        current.append((symbol, label))
+    st.session_state.qe_watchlist = current
+
+def fmt_money(value, currency, digits=2):
+    return f"{currency}{value:,.{digits}f}" if value is not None and np.isfinite(value) else "N/A"
+
+def fmt_pct(value):
+    return f"{value:.2%}" if value is not None and np.isfinite(value) else "N/A"
+
+def clean_label(label):
+    return re.sub(r"^[\s⭐🇮🇳🇺🇸🌐]+", "", str(label)).strip()
+
+# Navigation buttons use callbacks (not radio buttons) so card clicks and
+# sidebar clicks share exactly the same persistent navigation state.
+with st.sidebar:
+    st.markdown('<div class="qe-logo"><span class="qe-logo-mark">◈</span>QUANT EDGE</div>'
+                '<div class="qe-tagline">Derivatives research</div>', unsafe_allow_html=True)
+    section = st.session_state.qe_section
+    with st.container(key="qe_navigation"):
+        for group, pages in NAV_GROUPS.items():
+            st.markdown(f"### {group}")
+            for page in pages:
+                st.button(page, icon=f":material/{NAV_ICONS[page]}:", key=f"nav_{page}", use_container_width=True,
+                          type="primary" if section == page else "secondary",
+                          on_click=go_to, args=(page,))
+    with st.expander("Watchlist", expanded=bool(st.session_state.qe_watchlist)):
+        if not st.session_state.qe_watchlist:
+            st.caption("Save an analysed instrument to this session.")
+        for sym, name in st.session_state.qe_watchlist:
+            a, b = st.columns([4,1])
+            a.button(sym, key=f"watch_open_{sym}", use_container_width=True,
+                     on_click=queue_load, args=(sym, name), help=name)
+            b.button("×", key=f"watch_remove_{sym}", on_click=toggle_watch, args=(sym, name),
+                     help=f"Remove {sym}")
+    with st.expander("Analysis settings"):
+        n_mc = st.select_slider("Monte Carlo paths", [10_000,25_000,50_000,100_000], value=50_000)
+        bsteps = st.select_slider("Binomial tree steps", [100,200,300,500], value=200)
+        var_conf = st.slider("VaR confidence level", 0.90, 0.99, 0.95, 0.01)
+        pos_val = st.number_input("Underlying position notional", 10_000, 10_000_000, 100_000, 10_000)
+        rehedge_n = st.slider("Rehedge every N steps", 1, 10, 1)
+        hedge_cost = st.slider("Transaction cost (bps)", 0, 50, 5)
+        heston_on = st.checkbox("Heston stochastic vol (on demand)", value=False, help="Enable calibration when needed; it can be computationally expensive.")
+        merton_on = st.checkbox("Merton jump-diffusion", value=True)
+        xgb_on = st.checkbox("XGBoost vol forecast", value=True)
+        surf_exp = st.slider("Expiries for vol surface", 1, 8, 3)
+        st.caption("Risk measures use the underlying instrument's returns.")
+    with st.expander("Diagnostics"):
+        show_debug = st.checkbox("Show provider attempts", value=False)
+        st.caption("Use Streamlit Settings to select light or dark mode.")
+    st.caption("QUANT EDGE · v4.1.3")
+
+# No optional provider keys are shown: the existing fetch functions do not
+# actually make authenticated Polygon/Alpha Vantage/Twelve Data requests.
+polygon_key = av_key = td_key = ""
+
+# A prominent masthead welcomes the user and keeps the search workflow visible.
+st.markdown(
+    '<div class="qe-masthead">'
+    '<h1>QUANT <span class="qe-brand-accent">EDGE</span></h1>'
+    '<div class="qe-brand-subtitle">Derivatives pricing · Volatility analytics · Risk management</div>'
+    '</div>',
+    unsafe_allow_html=True,
+)
+
+# Search lives in the main workspace instead of consuming sidebar space.
+with st.container(key="qe_search"):
+    search_col, match_col, action_col = st.columns([2.7, 2.3, 1], vertical_alignment="bottom")
+    with search_col:
+        raw_query = st.text_input("Search instrument", placeholder="Company name, index or ticker symbol",
+                                  key="main_search").strip()
+    candidates = search_ticker_live(raw_query) if raw_query else POPULAR_TICKERS
+    labels = {sym: clean_label(label) for sym, label in candidates}
+    with match_col:
+        chosen = st.selectbox("Select matched instrument", list(labels), format_func=lambda sym: labels[sym],
+                             key=f"qe_candidate_{raw_query}", index=0) if labels else None
+    with action_col:
+        st.button("Analyse", type="primary", icon=":material/search:", disabled=chosen is None,
+                  use_container_width=True, key="qe_analyse", on_click=queue_load,
+                  args=(chosen, labels.get(chosen)))
+
+def fetch_workspace(ticker, display_name):
+    spot_h, hist, hist_src = get_spot_and_history(ticker, av_key, td_key)
+    if hist is None or hist.empty or spot_h is None or not np.isfinite(spot_h) or spot_h <= 0:
+        return None
+    hist = hist.copy().sort_index()
+    hist = hist[np.isfinite(hist["Close"]) & (hist["Close"] > 0)]
+    if len(hist)<2:
+        return None
+    hist["log_return"] = np.log(hist["Close"] / hist["Close"].shift(1))
+    rt_spot, rt_src = get_realtime_spot(ticker, polygon_key, av_key, td_key)
+    spot = float(rt_spot) if rt_spot and np.isfinite(rt_spot) and rt_spot > 0 else float(hist["Close"].iloc[-1])
+    rt_src = rt_src if rt_spot and np.isfinite(rt_spot) and rt_spot > 0 else f"{hist_src} (last historical close)"
+    meta=get_security_metadata(ticker)
+    currency=meta["currency"]
+    ccy=CURRENCY_SYMBOLS.get(currency,"GBp " if currency=="GBp" else currency+" " if currency!="UNKNOWN" else "")
+    benchmark=get_benchmark("GBP" if currency=="GBp" else currency)
+    exps_all, chains_all, opt_src, is_synth, debug_log, nse_spot = get_options_data(ticker, polygon_key)
+    if nse_spot and np.isfinite(nse_spot) and nse_spot > 0:
+        spot, rt_src = float(nse_spot), "NSE India (option chain underlying quote)"
+    if exps_all and chains_all:
+        exps_all = [e for e in exps_all if e in chains_all and not chains_all[e].empty
+                    and str(e) >= datetime.now().strftime("%Y-%m-%d")]
+    div_ref=dividend_reference(meta["dividend_info"],spot) if currency!="GBp" else {
+        "yield":None,"source":"Quote in pence; dividend cash amount unit not verified"}
+    if is_synth or not exps_all or not chains_all:
+        exps_all,chains_all=[],{}
+        opt_src,is_synth="Synthetic (BSM scenario)",True
+    return dict(ticker=ticker, name=meta.get("name") or display_name, spot=spot, hist=hist, hist_src=hist_src,
+                rt_src=rt_src, benchmark=benchmark, div_ref=div_ref, currency=currency, meta=meta, ccy=ccy,
+                exps_all=exps_all, chains_all=chains_all, opt_src=opt_src,
+                is_synth=is_synth, debug_log=debug_log, fetched_at=datetime.now().astimezone())
+
+request = st.session_state.pop("qe_load_request", None)
+if request:
+    with st.spinner(f"Retrieving market history and options for {request[0]}..."):
+        try:
+            new_snapshot = fetch_workspace(*request)
+        except Exception as exc:
+            new_snapshot = None
+            st.error(f"Unable to complete data retrieval for {request[0]}: {exc}")
+    if new_snapshot is None:
+        st.error(f"No usable price history for {request[0]}. Try another instrument or retry. "
+                 "No fabricated market prices are displayed.")
+        st.session_state.qe_snapshot = None
+    else:
+        st.session_state.qe_snapshot = new_snapshot
+
+section = st.session_state.qe_section
+snapshot = st.session_state.qe_snapshot
+if snapshot is None:
+    st.title("Research workspace")
+    st.write("Select an instrument above to retrieve its market history and available options contracts.")
+    st.subheader("Quick access")
+    for col, (sym, label) in zip(st.columns(3), [POPULAR_TICKERS[0], POPULAR_TICKERS[5], POPULAR_TICKERS[7]]):
+        col.button(sym, key=f"quick_{sym}", help=label, use_container_width=True,
+                   on_click=queue_load, args=(sym,label))
+    st.caption("Quotes are retrieved on demand. The dashboard does not imply a streaming market feed.")
+    st.stop()
+
+ticker_input, display_name = snapshot["ticker"], snapshot["name"]
+spot, hist, hist_src = snapshot["spot"], snapshot["hist"].copy(), snapshot["hist_src"]
+rt_src, ccy, currency = (snapshot[k] for k in ("rt_src","ccy","currency"))
+benchmark,div_ref,meta=(snapshot[k] for k in ("benchmark","div_ref","meta"))
+exps_all, chains_all, opt_src, is_synth, debug_log = (
+    snapshot[k] for k in ("exps_all","chains_all","opt_src","is_synth","debug_log"))
+fetch_time = snapshot["fetched_at"].strftime("%d %b %Y, %H:%M:%S %Z")
+last_hist_date = str(pd.Timestamp(hist.index[-1]).date())
+with st.container(key="qe_instrument_header"):
+    title_col, saved_col, refresh_col = st.columns([6,1,1],vertical_alignment="center")
+    with title_col:
+        meta_line=" · ".join(str(v) for v in (ticker_input,meta.get("exchange"),currency,meta.get("sector")) if v)
+        st.markdown(f'<div class="qe-instrument-block"><div class="qe-instrument">{html.escape(clean_label(display_name.split(" (")[0]))}</div>'
+                    f'<div class="qe-meta">{html.escape(meta_line)}</div></div>',unsafe_allow_html=True)
+    saved = any(sym == ticker_input for sym, _ in st.session_state.qe_watchlist)
+    saved_col.button("Saved" if saved else "Watch",icon=":material/bookmark:" if saved else ":material/bookmark_add:",
+                     key="save_current",on_click=toggle_watch,args=(ticker_input,display_name),use_container_width=True,
+                     help="Add or remove instrument from your watchlist")
+    refresh_col.button("Refresh",icon=":material/refresh:",key="refresh_current",use_container_width=True,
+                       on_click=queue_refresh,args=(ticker_input,display_name))
+    if is_synth:
+        status='<span class="qe-status qe-status-warn">MODEL SCENARIO · no exchange options</span>'
+    else:
+        status=f'<span class="qe-status qe-status-ok">{html.escape(opt_src)}</span>'
+    st.markdown(f'<div class="qe-status-row"><span class="qe-status">{html.escape(rt_src)}</span>{status}'
+                f'<span class="qe-status">History: {html.escape(last_hist_date)}</span>'
+                f'<span class="qe-status">Retrieved {html.escape(snapshot["fetched_at"].strftime("%H:%M %Z"))}</span></div>',
+                unsafe_allow_html=True)
+
+# Fill the KPI row after reading the contract inputs, keeping it above them visually.
+overview_kpis=st.container() if section=="Overview" else None
+context_key=f"{ticker_input}_{'scenario' if is_synth else 'quoted'}"
+rate_default=benchmark.get("rate")
+div_default=div_ref.get("yield")
+assumption_key=f"{context_key}_{benchmark.get('date') or 'manual'}"
+with st.expander("Scenario contract & assumptions" if is_synth else "Contract & assumptions",
+                 expanded=section!="Overview" or rate_default is None):
+    c1,c2=st.columns(2)
+    r_value=c1.number_input(f"Risk-free rate ({'GBP' if currency=='GBp' else currency}, %)",min_value=-10.0,max_value=50.0,
+                            value=float(rate_default*100) if rate_default is not None else None,
+                            step=.05,format="%.4f",key=f"qe_rate_{assumption_key}")
+    d_value=c2.number_input("Dividend yield assumption (%)",min_value=0.0,max_value=100.0,
+                            value=float(div_default*100) if div_default is not None else 0.0,
+                            format="%.3f",step=.1,key=f"qe_div_{context_key}")
+    if r_value is None:
+        st.warning("A verified benchmark is unavailable for this currency. Enter a rate to enable valuation; no USD proxy is substituted.")
+    if rate_default is not None:
+        rt_label=f"{benchmark['source']} · {benchmark.get('date','')}"
+        st.caption(rt_label)
+        if benchmark.get("url"): st.markdown(f"[View benchmark source]({benchmark['url']})")
+    if div_default is None:
+        st.caption("Dividend data unavailable. Model assumes 0% unless you enter a yield. This is not a verified zero.")
+    else:
+        st.caption(f"Dividend source: {div_ref['source']}. You may override the model assumption.")
+    if is_synth:
+        st.caption("Scenario expiry dates and strikes are model-generated. No exchange quotes, OI or volume are available. Scenario premiums are recomputed when assumptions change.")
+    rate=float(r_value/100) if r_value is not None else None
+    div_yield=float(d_value/100) if d_value is not None else 0.0
+    rate_source=("Manual override" if rate_default is None or (rate is not None and abs(rate-rate_default)>1e-8)
+                 else f"{benchmark['source']} ({benchmark.get('date')})")
+    div_source=("Assumed zero — provider data unavailable" if div_default is None and div_yield==0
+                else "Manual override" if div_default is None or abs(div_yield-div_default)>1e-8 else div_ref["source"])
+    if is_synth:
+        # No synthetic valuation is surfaced until a rate is chosen.
+        vol_scenario=historical_vol(hist["log_return"])
+        vol_scenario=vol_scenario if np.isfinite(vol_scenario) and vol_scenario>0 else .25
+        exps_all,chains_all=_synthetic_chain(spot,rate if rate is not None else 0,div_yield,vol_scenario)
+        st.caption(f"Scenario volatility: {vol_scenario:.2%} ({'historical estimate' if len(hist)>10 else 'illustrative assumption if history is insufficient'}).")
+    c1,c2,c3=st.columns([1.3,1.2,1])
+    with c1:
+        expiry=st.selectbox("Scenario maturity" if is_synth else "Listed expiry",exps_all,index=min(2,len(exps_all)-1),key=f"expiry_{context_key}")
+    chain=chains_all.get(expiry,pd.DataFrame())
+    strikes=sorted(chain["strike"].dropna().unique().tolist()) if not chain.empty else []
+    def_idx=min(range(len(strikes)),key=lambda i:abs(strikes[i]-spot)) if strikes else 0
+    with c2:
+        strike=float(st.selectbox("Scenario strike" if is_synth else "Listed strike",strikes,index=def_idx,
+                                 key=f"strike_{context_key}_{expiry}") if strikes else st.number_input("Strike",value=float(spot)))
+    with c3:
+        option_type=st.selectbox("Option type",["call","put"],format_func=str.title,key="qe_option_type")
+if show_debug and debug_log:
+    with st.expander("Provider attempts",expanded=True):
+        for line in debug_log: st.text(line)
+if rate is None:
+    if overview_kpis is not None:
+        k1,k2,k3,k4=overview_kpis.columns(4)
+        k1.metric("Underlying price",fmt_money(spot,ccy))
+        k2.metric("Daily return (last close)",fmt_pct(hist["Close"].iloc[-1]/hist["Close"].iloc[-2]-1))
+        k3.metric("Market implied vol","N/A")
+        k4.metric("Historical vol",fmt_pct(historical_vol(hist["log_return"])))
+    st.info("Enter a currency-appropriate risk-free rate in Contract & assumptions to continue.")
+    st.stop()
+tau = max((date.fromisoformat(expiry)-date.today()).days,1)/365
+pc_col = "mid_price" if "mid_price" in chain.columns else "lastPrice"
+rs = chain[(chain["strike"]==strike)&(chain["type"]==option_type)] if not chain.empty else pd.DataFrame()
+market_price = float(rs[pc_col].iloc[0]) if not rs.empty and pc_col in rs and pd.notna(rs[pc_col].iloc[0]) else np.nan
+
+with st.spinner("Computing contract analytics..."):
+    (h_vol, e_vol, g_vol, x_vol, iv, vol_fp, mfiv, pcr_oi, pcr_vol, bsm_p, binom_p, mc_p, mc_err, heston_p, h_params, merton_p, greeks, hist, trend, var_dict, fwd) = compute_contract(
+        hist, chain, market_price, spot, strike, rate, div_yield, tau,
+        option_type, pc_col, xgb_on, n_mc, bsteps, heston_on, merton_on, var_conf, pos_val)
+
 
 # =============================================================================
 # SECTION RENDERING
 # =============================================================================
 
-if section == "🎯 Overview":
-    st.markdown('<div class="qe-section">🎯 Executive Overview</div>', unsafe_allow_html=True)
+# These rows power the dashboard and CSV/XLSX exports; "N/A" stays missing.
+quote_value = market_price if not is_synth and np.isfinite(market_price) and market_price>0 else np.nan
+market_iv = iv if not is_synth else np.nan
+day_change = hist["Close"].iloc[-1] / hist["Close"].iloc[-2] - 1 if len(hist)>=2 else np.nan
+if overview_kpis is not None:
+    k1,k2,k3,k4=overview_kpis.columns(4)
+    k1.metric("Underlying price",fmt_money(spot,ccy))
+    k2.metric("Daily return (last close)",fmt_pct(day_change),
+              help="Return of the two latest historical closes, not intraday quote change.")
+    k3.metric("Market implied vol",fmt_pct(market_iv))
+    k4.metric("Historical vol",fmt_pct(h_vol),help="Annualised volatility of up to 252 daily returns.")
+var_hist = var_dict.get("hist_var", np.nan)
+es_hist = var_dict.get("hist_cvar", np.nan)
+dashboard_export = pd.DataFrame([
+    ("Instrument", ticker_input), ("Price source", rt_src), ("Options source", opt_src),
+    ("History source", hist_src), ("Retrieved", fetch_time), ("History through", last_hist_date),
+    ("Chain type", "Synthetic" if is_synth else "Provider-retrieved"), ("Currency symbol", ccy),
+    ("Underlying", spot), ("Latest historical daily return", day_change),
+    ("Selected expiry", expiry), ("Selected strike", strike), ("Option type", option_type),
+    ("Risk-free assumption", rate), ("Risk-free provenance",rate_source), ("Rate reference date",benchmark.get("date") if rate_source!="Manual override" else "Manual"), ("Dividend yield assumption", div_yield), ("Dividend provenance",div_source), ("Quote currency",currency),
+    ("Quoted premium (mid or last)", quote_value), ("BSM premium", bsm_p),
+    ("Market implied volatility", market_iv), ("Historical volatility", h_vol),
+    ("GARCH forecast", g_vol), ("Delta per unit", greeks["delta"]),
+    ("Gamma per unit", greeks["gamma"]), ("Vega per 1 vol point", greeks["vega"]),
+    ("Underlying notional", pos_val), ("Confidence", var_conf),
+    ("1-day historical VaR", var_hist), ("1-day historical expected shortfall", es_hist),
+], columns=["Metric","Value"])
 
-    # KPI cards
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Implied Vol", f"{iv:.1%}" if not np.isnan(iv) else "N/A")
-    k2.metric("BSM Price", f"{ccy}{bsm_p:.4f}")
-    k3.metric("Delta", f"{greeks['delta']:.4f}")
-    k4.metric("Theta/day", f"{greeks['theta']:.4f}")
+def dashboard_card(col, title, lines, target, key):
+    with col:
+        with st.container(border=True):
+            st.markdown(f"**{title}**")
+            items = "".join(f'<div class="qe-module-line"><span class="qe-module-label">{html.escape(str(label))}</span>'
+                            f'<span class="qe-module-value">{html.escape(str(value))}</span></div>'
+                            for label,value in lines)
+            st.markdown(items,unsafe_allow_html=True)
+            st.button(f"Open {title.lower()}", key=key, use_container_width=True,
+                      on_click=go_to, args=(target,))
 
-    # Price chart with MA overlay
-    st.markdown("### Price Trajectory")
-    fig_px = go.Figure()
-    fig_px.add_trace(go.Scatter(x=hist.index, y=hist["Close"], name="Close",
-                                  line=dict(color=PALETTE["primary"], width=2),
-                                  fill="tozeroy", fillcolor="rgba(99,102,241,0.05)"))
-    fig_px.add_trace(go.Scatter(x=hist.index, y=hist["ma50"], name="MA 50",
-                                  line=dict(color=PALETTE["warning"], width=1.5, dash="dot")))
-    fig_px.add_trace(go.Scatter(x=hist.index, y=hist["ma200"], name="MA 200",
-                                  line=dict(color=PALETTE["danger"], width=1.5, dash="dash")))
-    apply_pro_style(fig_px, f"{ticker_input} — Price History with Moving Averages", 420)
-    st.plotly_chart(fig_px, use_container_width=True, theme="streamlit")
+if section == "Overview":
+    st.caption(f"{'Scenario' if is_synth else 'Contract'}: {option_type.title()} · {expiry} · Strike {fmt_money(strike,ccy)} · {currency} rate {fmt_pct(rate)} · Dividend {fmt_pct(div_yield)}" +
+               (" (assumed)" if div_ref.get("yield") is None else ""))
+    st.subheader("Market history")
+    period, chart_style = st.columns([3,2])
+    lookback = period.radio("Range", ["1M","3M","6M","1Y","All"], index=3, horizontal=True, key="price_range",label_visibility="collapsed")
+    chart_type = chart_style.radio("Display", ["Candlestick","Line"], horizontal=True, key="price_chart_type",label_visibility="collapsed")
+    plot_hist = hist if lookback=="All" else hist.tail({"1M":22,"3M":63,"6M":126,"1Y":252}[lookback])
+    has_volume = "Volume" in plot_hist and plot_hist["Volume"].notna().any()
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[.78,.22],
+                        vertical_spacing=.04) if has_volume else go.Figure()
+    def add_trace(trace, row=1):
+        if has_volume:
+            fig.add_trace(trace,row=row,col=1)
+        else:
+            fig.add_trace(trace)
+    if chart_type=="Candlestick" and all(c in plot_hist for c in ("Open","High","Low","Close")):
+        add_trace(go.Candlestick(x=plot_hist.index,open=plot_hist.Open,high=plot_hist.High,
+                                 low=plot_hist.Low,close=plot_hist.Close,name="OHLC",
+                                 increasing_line_color="#0d9488",decreasing_line_color="#dc2626"))
+    else:
+        add_trace(go.Scatter(x=plot_hist.index,y=plot_hist.Close,name="Close",
+                             line=dict(color=PALETTE["primary"],width=2)))
+    for name,column,color in [("MA 50","ma50","#d97706"),("MA 200","ma200","#64748b")]:
+        if column in plot_hist and plot_hist[column].notna().any():
+            add_trace(go.Scatter(x=plot_hist.index,y=plot_hist[column],name=name,line=dict(color=color,width=1.3)))
+    if has_volume:
+        add_trace(go.Bar(x=plot_hist.index,y=plot_hist.Volume,name="Volume",
+                         marker_color="#94a3b8",opacity=.55),row=2)
+        fig.update_yaxes(title_text="Volume",row=2,col=1)
+        fig.update_yaxes(title_text=ccy,row=1,col=1)
+    else:
+        fig.update_yaxes(title_text=ccy)
+    fig.update_layout(xaxis_rangeslider_visible=False)
+    apply_pro_style(fig,"",315,True)
+    st.plotly_chart(fig,use_container_width=True,theme="streamlit")
+    st.caption(f"Historical OHLC/volume from {hist_src}. Yahoo Finance history is adjusted when used.")
+    st.subheader("Analytical modules")
+    c1,c2,c3,c4=st.columns(4)
+    pricing_diff = bsm_p-quote_value if np.isfinite(quote_value) else np.nan
+    dashboard_card(c1,"Data monitor",[
+        ("Price provider",rt_src),("Option data", "Synthetic" if is_synth else opt_src),
+        ("History through",last_hist_date),("Retrieved",snapshot["fetched_at"].strftime("%H:%M %Z"))],"Data Monitor","card_data")
+    dashboard_card(c2,"Option valuation",[
+        ("Quoted premium",fmt_money(quote_value,ccy,4)),("BSM theoretical",fmt_money(bsm_p,ccy,4)),
+        ("BSM − quote",fmt_money(pricing_diff,ccy,4)),("Pricing volatility",fmt_pct(vol_fp))],"Pricing & Volatility","card_pricing")
+    dashboard_card(c3,"Volatility monitor",[
+        ("Market IV",fmt_pct(market_iv)),("Historical vol",fmt_pct(h_vol)),
+        ("GARCH forecast",fmt_pct(g_vol)),("EWMA",fmt_pct(e_vol))],"Forecasting","card_vol")
+    dashboard_card(c4,"Risk monitor",[
+        ("Option delta / unit",f"{greeks['delta']:.4f}"),("Gamma / Vega",f"{greeks['gamma']:.4f} / {greeks['vega']:.4f}"),("1-day historical VaR",fmt_money(var_hist,ccy)),
+        ("Expected shortfall",fmt_money(es_hist,ccy))],"Risk","card_risk")
+    st.caption(f"Risk estimates refer to {fmt_money(pos_val,ccy,0)} of underlying exposure at {var_conf:.0%} confidence, not option portfolio VaR. IV rank requires historical IV data, which is not provided by these feeds.")
 
-    # Signals
-    ov, on_notes, _ = rec_options(iv, g_vol if not np.isnan(g_vol) else e_vol,
-                                     h_vol, trend, strike/spot, int(tau*365), pcr_oi)
-    fv_sig, fn_notes, _ = rec_futures(spot, fwd, 0.0, rate, div_yield, trend, tau, ccy)
 
-    st.markdown("### Trading Signals")
-    sig_c1, sig_c2 = st.columns(2)
-    with sig_c1:
-        st.markdown(f"""
-        <div class="qe-card" style="border-left: 4px solid #6366f1; padding: 20px;">
-          <div class="qe-card-title" style="font-size: 0.75rem; font-weight: 700;
-                       text-transform: uppercase; letter-spacing: 1px; margin-bottom: 8px;">
-            📊 OPTIONS
-          </div>
-          <div class="qe-card-heading" style="font-size: 1.2rem; font-weight: 700; margin-bottom: 12px;">
-            {ov}
-          </div>
-          <div class="qe-card-body" style="font-size: 0.85rem; line-height: 1.5;">
-            {"<br>• ".join([""] + on_notes)}
-          </div>
-        </div>
-        """, unsafe_allow_html=True)
-    with sig_c2:
-        st.markdown(f"""
-        <div class="qe-card" style="border-left: 4px solid #22d3ee; padding: 20px;">
-          <div class="qe-card-title-cyan" style="font-size: 0.75rem; font-weight: 700;
-                       text-transform: uppercase; letter-spacing: 1px; margin-bottom: 8px;">
-            📦 FUTURES
-          </div>
-          <div class="qe-card-heading" style="font-size: 1.2rem; font-weight: 700; margin-bottom: 12px;">
-            {fv_sig}
-          </div>
-          <div class="qe-card-body" style="font-size: 0.85rem; line-height: 1.5;">
-            {"<br>• ".join([""] + fn_notes)}
-          </div>
-        </div>
-        """, unsafe_allow_html=True)
+    st.download_button("Export dashboard snapshot (.csv)",dashboard_export.to_csv(index=False).encode("utf-8-sig"),
+                       f"QUANT_EDGE_{ticker_input}_snapshot.csv","text/csv")
 
-elif section == "📊 Pricing & Volatility":
-    st.markdown('<div class="qe-section">📊 Pricing & Volatility Analysis</div>',
+elif section == "Data Monitor":
+    st.subheader("Data provenance")
+    rows = [
+        {"Dataset":"Underlying quote","Provider":rt_src,"Status":"Returned","Timestamp":"Quote timestamp not supplied"},
+        {"Dataset":"Historical OHLC","Provider":hist_src,"Status":f"{len(hist):,} observations","Timestamp":last_hist_date},
+        {"Dataset":"Option chain","Provider":opt_src,"Status":"Model-generated" if is_synth else f"{len(exps_all)} expiries returned","Timestamp":"Exchange timestamp not supplied"},
+        {"Dataset":"Risk-free assumption","Provider":rate_source,"Status":fmt_pct(rate),"Timestamp":benchmark.get("date") if rate_source!="Manual override" else "Manual"},
+        {"Dataset":"Dividend assumption","Provider":div_source,"Status":fmt_pct(div_yield),"Timestamp":"Latest metadata / manual"},
+    ]
+    st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
+    st.caption(f"Workspace retrieval completed {fetch_time}. This is not the exchange quote timestamp. Historical requests may use a five-minute cache.")
+    if benchmark.get("url"): st.markdown(f"[Benchmark reference]({benchmark['url']})")
+    st.subheader("Provider attempts")
+    for line in debug_log or ["No provider logs returned."]:
+        st.text(line)
+    st.download_button("Export source and analytics snapshot (.csv)",dashboard_export.to_csv(index=False).encode("utf-8-sig"),
+                       f"QUANT_EDGE_{ticker_input}_sources.csv","text/csv")
+
+elif section == "Option Chain":
+    st.subheader("Option chain" if not is_synth else "Synthetic option chain")
+    st.caption(f"{expiry} · {opt_src} · {currency} per underlying unit. " + ("Scenario premiums only; no market quotes." if is_synth else "Unreturned quote fields remain missing."))
+    side = st.radio("Contracts",["Both","Calls","Puts"],horizontal=True,key="chain_side")
+    data = chain.copy()
+    if side!="Both":
+        data = data[data["type"]==("call" if side=="Calls" else "put")]
+    if data.empty:
+        st.info("No contracts available for this selection.")
+    else:
+        data["calculated_iv"] = data.apply(lambda row: implied_vol(
+            row.get(pc_col,np.nan),spot,row["strike"],rate,div_yield,tau,row["type"]),axis=1)
+        data = data.sort_values(["strike","type"])
+        display_cols = [c for c in ["type","strike","bid","ask","lastPrice","mid_price","openInterest","volume","calculated_iv"] if c in data]
+        table = data[display_cols].rename(columns={"type":"Type","strike":"Strike","bid":"Bid","ask":"Ask",
+            "lastPrice":"Last","mid_price":"Mid or last","openInterest":"Open interest","volume":"Volume",
+            "calculated_iv":"Model IV"})
+        table["Model IV (%)"] = table.pop("Model IV")*100
+        if is_synth:
+            table=table.drop(columns=["Bid","Ask","Last","Open interest","Volume"],errors="ignore").rename(columns={"Mid or last":"Scenario premium"})
+        elif "premium_basis" in data:
+            table["Premium basis"]=data["premium_basis"].values
+        st.dataframe(table,hide_index=True,use_container_width=True,height=560)
+        table = table.assign(Source=opt_src,Expiry=expiry,Instrument=ticker_input)
+        st.download_button("Download option chain (.csv)",table.to_csv(index=False).encode("utf-8-sig"),
+                           f"QUANT_EDGE_{ticker_input}_{expiry}_chain.csv","text/csv")
+        st.subheader("Option chain heatmap")
+        choices={"Model IV (%)":"Model IV (%)"}
+        if is_synth:
+            choices["Model premium"]="Scenario premium"
+        else:
+            choices.update({"Quoted premium":"Mid or last","Open interest":"Open interest","Volume":"Volume"})
+        metric=st.selectbox("Heatmap metric",list(choices),key="chain_heat_metric")
+        col=choices[metric]
+        if col in table:
+            heat=table.pivot_table(index="Type",columns="Strike",values=col,aggfunc="mean")
+            if heat.empty or not np.isfinite(heat.to_numpy(dtype=float)).any():
+                st.info("No returned values for this heatmap metric.")
+            else:
+                fig_heat=go.Figure(go.Heatmap(x=heat.columns.tolist(),y=[v.title() for v in heat.index],
+                    z=heat.values,colorscale="Teal",hovertemplate="Strike: %{x}<br>%{y}<br>Value: %{z:.3f}<extra></extra>"))
+                apply_pro_style(fig_heat,f"{'Scenario ' if is_synth else ''}{metric} by strike",250,False)
+                st.plotly_chart(fig_heat,use_container_width=True)
+
+
+elif section == "Compare":
+    st.subheader("Instrument comparison")
+    st.caption("Local-currency price returns, not FX-adjusted investor returns. Available date ranges are aligned to common dates.")
+    with st.form("compare_form"):
+        new_symbols=st.text_input("Additional tickers (comma separated)",placeholder="e.g. RELIANCE.NS, AAPL, MSFT",key="comparison_symbols")
+        watch_options=[sym for sym,_ in st.session_state.qe_watchlist if sym!=ticker_input]
+        from_watch=st.multiselect("Watchlist instruments",watch_options)
+        compare_run=st.form_submit_button("Fetch comparison",type="primary")
+    if compare_run:
+        symbols=list(dict.fromkeys([ticker_input]+from_watch+[x.strip().upper() for x in new_symbols.split(",") if x.strip()]))[:6]
+        comp={}
+        with st.spinner("Retrieving comparison histories..."):
+            for sym in symbols:
+                if sym==ticker_input:
+                    h,src,code=hist.copy(),hist_src,currency
+                else:
+                    try:
+                        _,h,src=get_spot_and_history(sym,av_key,td_key)
+                        code=get_security_metadata(sym)["currency"]
+                    except Exception:
+                        h=None
+                if h is None or h.empty or "Close" not in h:
+                    st.warning(f"No usable market history for {sym}.")
+                    continue
+                idx=pd.DatetimeIndex(h.index)
+                idx=idx.tz_localize(None) if idx.tz is not None else idx
+                close=pd.Series(pd.to_numeric(h["Close"],errors="coerce").values,index=idx.normalize()).dropna()
+                close=close[close>0].groupby(level=0).last().sort_index()
+                if len(close)>=2:comp[sym]={"close":close,"source":src,"currency":code}
+        st.session_state.qe_compare=comp
+    comp=st.session_state.qe_compare
+    if comp:
+        range_name=st.radio("Comparison range",["1M","3M","6M","1Y"],index=3,horizontal=True,key="compare_range")
+        n={"1M":22,"3M":63,"6M":126,"1Y":252}[range_name]
+        joined=pd.concat({sym:v["close"] for sym,v in comp.items()},axis=1,join="inner").dropna().tail(n+1)
+        if len(joined)<2:
+            st.warning("Not enough common trading dates for a like-for-like comparison.")
+        else:
+            normed=joined/joined.iloc[0]*100
+            returns=joined.pct_change().dropna()
+            fig_comp=go.Figure()
+            rows=[]
+            for sym,v in comp.items():
+                fig_comp.add_trace(go.Scatter(x=normed.index,y=normed[sym],name=sym,mode="lines"))
+                rows.append({"Instrument":sym,"Currency":v["currency"],"Latest common close":joined[sym].iloc[-1],
+                             "Period return":joined[sym].iloc[-1]/joined[sym].iloc[0]-1,
+                             "Annualised vol":returns[sym].std(ddof=1)*np.sqrt(252),
+                             "First common date":str(joined.index[0].date()),"Last common date":str(joined.index[-1].date()),
+                             "Source":v["source"]})
+            apply_pro_style(fig_comp,"Rebased performance (100 at first common close)",350)
+            st.plotly_chart(fig_comp,use_container_width=True)
+            table=pd.DataFrame(rows)
+            st.dataframe(table,hide_index=True,use_container_width=True,column_config={
+                "Period return":st.column_config.NumberColumn("Period return",format="percent"),
+                "Annualised vol":st.column_config.NumberColumn("Annualised vol",format="percent")})
+            if len(joined.columns)>1:
+                st.subheader("Daily return correlation")
+                corr=returns.corr()
+                fig_corr=go.Figure(go.Heatmap(z=corr.values,x=list(corr.columns),y=list(corr.index),zmin=-1,zmax=1,
+                                              colorscale="RdBu",text=np.round(corr.values,2),texttemplate="%{text}"))
+                apply_pro_style(fig_corr,"Correlation on common observations",310,False)
+                st.plotly_chart(fig_corr,use_container_width=True)
+            st.download_button("Export comparison (.csv)",table.to_csv(index=False).encode("utf-8-sig"),"QE_comparison.csv","text/csv")
+    else:
+        st.info("Enter one or more tickers, or select from your watchlist, and fetch the comparison.")
+
+elif section == "Portfolio Greeks":
+    st.subheader("Portfolio Greeks")
+    st.caption(f"Multi-leg option portfolio on {ticker_input} only. Signed quantities and your supplied contract multiplier determine exposure in {currency}. No exchange lot size is assumed.")
+    portfolio=st.session_state.qe_portfolios.setdefault(ticker_input,[])
+    with st.form(f"portfolio_form_{ticker_input}",clear_on_submit=False):
+        p1,p2,p3=st.columns(3)
+        leg_type=p1.selectbox("Option type",["call","put"],format_func=str.title,key="port_type")
+        leg_exp=p2.selectbox("Maturity",exps_all,index=exps_all.index(expiry),key=f"port_exp_{context_key}")
+        leg_strike=p3.number_input("Strike (manual; use listed strikes for market contracts)",min_value=.0001,value=float(strike),format="%.4f")
+        p4,p5,p6=st.columns(3)
+        qty=p4.number_input("Signed contracts (+long, −short)",min_value=-10000,max_value=10000,value=1,step=1)
+        multiplier=p5.number_input("Units per contract",min_value=1,max_value=100000,value=1,step=1)
+        leg_vol=p6.number_input("Pricing volatility (%)",min_value=.01,max_value=500.,value=float(max(.01,min(500,vol_fp*100))),step=1.)
+        add_leg=st.form_submit_button("Add modelled leg",type="primary")
+    if add_leg:
+        if qty==0:
+            st.warning("Enter a nonzero signed position.")
+        elif len(portfolio)>=20:
+            st.warning("Portfolio limit: 20 legs.")
+        else:
+            portfolio.append({"Type":leg_type,"Expiry":leg_exp,"Strike":float(leg_strike),"Contracts":int(qty),
+                "Multiplier":int(multiplier),"Volatility":float(leg_vol/100)})
+    if portfolio:
+        rows=[]
+        spot_grid=np.linspace(spot*.7,spot*1.3,101)
+        pnl=np.zeros(len(spot_grid))
+        for i,leg in enumerate(portfolio):
+            t=max((date.fromisoformat(leg["Expiry"])-date.today()).days,0)/365
+            size=leg["Contracts"]*leg["Multiplier"]
+            v=leg["Volatility"]
+            k=leg["Strike"]
+            base=bsm_price(spot,k,rate,div_yield,v,t,leg["Type"])
+            g=bsm_greeks(spot,k,rate,div_yield,v,t,leg["Type"])
+            if t<=0:
+                g={key:np.nan for key in g}
+            pnl+=size*np.array([bsm_price(x,k,rate,div_yield,v,t,leg["Type"])-base for x in spot_grid])
+            rows.append({**leg,"Leg":i+1,"Model value":base*size,**{key:g[key]*size for key in ("delta","gamma","vega","theta","rho")}})
+        result=pd.DataFrame(rows)
+        totals=result[["Model value","delta","gamma","vega","theta","rho"]].sum(min_count=len(result))
+        for col,(name,key) in zip(st.columns(5),[("Net delta","delta"),("Net gamma","gamma"),("Vega / vol point","vega"),("Theta / day","theta"),("Model value","Model value")]):
+            col.metric(name,fmt_money(totals[key],ccy,2) if key=="Model value" else f"{totals[key]:,.4f}")
+        if result[["delta","gamma","vega","theta","rho"]].isna().any().any():
+            st.warning("One or more legs have expired. Greeks are unavailable until those legs are removed.")
+        st.dataframe(result,hide_index=True,use_container_width=True)
+        fig_port=go.Figure(go.Scatter(x=spot_grid,y=pnl,mode="lines",line=dict(color=PALETTE["primary"],width=2.5)))
+        fig_port.add_hline(y=0,line_dash="dash")
+        fig_port.add_vline(x=spot,line_dash="dot")
+        fig_port.update_yaxes(title=f"P&L ({currency})")
+        fig_port.update_xaxes(title=f"Underlying ({currency})")
+        apply_pro_style(fig_port,"Immediate spot shock: model value change, constant IV/time",340,False)
+        st.plotly_chart(fig_port,use_container_width=True)
+        st.caption("Per-unit BSM Greeks × signed contracts × supplied units. Scenario excludes premiums paid, execution costs and margin; it is not realised trading P&L.")
+        r1,r2=st.columns([3,1])
+        remove=r1.selectbox("Remove leg",list(range(1,len(portfolio)+1)),key="remove_leg_select")
+        if r2.button("Remove leg",key="remove_leg"):
+            portfolio.pop(remove-1);st.rerun()
+        st.download_button("Export portfolio Greeks (.csv)",result.to_csv(index=False).encode("utf-8-sig"),f"QE_{ticker_input}_portfolio.csv","text/csv")
+    else:
+        st.info("Add long or short modelled option legs to obtain net Greeks and scenario exposure.")
+
+elif section == "History":
+    st.subheader("Saved analysis sessions")
+    st.caption("Save an immutable analytical snapshot for later comparison. History is private to the current Streamlit session unless you download an archive. It is not stored in a shared server database.")
+    if st.button("Save current analysis",key="history_save",type="primary"):
+        record=dict(zip(dashboard_export["Metric"],dashboard_export["Value"]))
+        record["Saved at"]=datetime.now().astimezone().isoformat(timespec="seconds")
+        st.session_state.qe_history=([record]+st.session_state.qe_history)[:100]
+        st.success("Current snapshot saved to this session.")
+    archive=st.session_state.qe_history
+    if archive:
+        records=pd.DataFrame(archive)
+        summary_cols=[c for c in ["Saved at","Instrument","Quote currency","Underlying","Market implied volatility","Historical volatility","Selected expiry","Selected strike","Chain type","BSM premium"] if c in records]
+        st.dataframe(records[summary_cols],hide_index=True,use_container_width=True)
+        idx=st.selectbox("Review saved snapshot",list(range(len(archive))),
+                         format_func=lambda i:f'{archive[i].get("Instrument","")} · {archive[i].get("Saved at","")}')
+        st.dataframe(pd.DataFrame(list(archive[idx].items()),columns=["Metric","Saved value"]).astype(str),hide_index=True,use_container_width=True)
+        st.download_button("Download complete history (.csv)",records.to_csv(index=False).encode("utf-8-sig"),"QE_analysis_history.csv","text/csv")
+    else: st.info("No saved analytical snapshots yet.")
+    with st.expander("Restore a previously downloaded history"):
+        restored=st.file_uploader("Select an exported QUANT EDGE history CSV",type=["csv"],key="history_upload")
+        if restored is not None and st.button("Import archive",key="history_import"):
+            try:
+                if restored.size>2_000_000: raise ValueError("Archive exceeds 2 MB.")
+                loaded=pd.read_csv(restored)
+                if not {"Instrument","Saved at","Chain type"}.issubset(loaded.columns):
+                    raise ValueError("File is not a QUANT EDGE history archive.")
+                st.session_state.qe_history=(loaded.head(100).to_dict("records")+st.session_state.qe_history)[:100]
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not import: {exc}")
+
+elif section == "Pricing & Volatility":
+    st.markdown('<div class="qe-section">Pricing & Volatility Analysis</div>',
                   unsafe_allow_html=True)
 
     # Vol metrics
@@ -1961,8 +2377,8 @@ elif section == "📊 Pricing & Volatility":
     v2.metric("EWMA", f"{e_vol:.1%}" if not np.isnan(e_vol) else "N/A")
     v3.metric("GARCH", f"{g_vol:.1%}" if not np.isnan(g_vol) else "N/A")
     v4.metric("XGBoost", f"{x_vol:.1%}" if not np.isnan(x_vol) else "N/A")
-    v5.metric("Implied", f"{iv:.1%}" if not np.isnan(iv) else "N/A")
-    v6.metric("Model-Free IV", f"{mfiv:.1%}" if not np.isnan(mfiv) else "N/A")
+    v5.metric("Synthetic implied" if is_synth else "Implied", f"{iv:.1%}" if not np.isnan(iv) else "N/A")
+    v6.metric("Model-Free IV", f"{mfiv:.1%}" if not is_synth and not np.isnan(mfiv) else "N/A")
 
     if pcr_oi is not None:
         p1, p2 = st.columns(2)
@@ -1990,7 +2406,7 @@ elif section == "📊 Pricing & Volatility":
                                  line=dict(color=PALETTE["secondary"], width=2)))
     fig_v.add_trace(go.Scatter(x=ewma_s.index, y=ewma_s, name="EWMA",
                                  line=dict(color=PALETTE["warning"], width=1.5, dash="dot")))
-    if not np.isnan(iv):
+    if not is_synth and not np.isnan(iv):
         fig_v.add_hline(y=float(iv), line_dash="dash", line_color=PALETTE["danger"],
                           annotation_text=f"Current IV: {iv:.1%}",
                           annotation_font=dict(color=PALETTE["danger"]))
@@ -1999,41 +2415,44 @@ elif section == "📊 Pricing & Volatility":
     st.plotly_chart(fig_v, use_container_width=True, theme="streamlit")
 
     st.markdown("### Option Pricing — Multi-Model Comparison")
+    st.caption("BSM and other models use the selected implied volatility when it can be solved. A small BSM–quote difference is therefore not independent evidence of mispricing.")
     if is_synth:
-        st.info("💡 Market price is BSM-theoretic (synthetic chain).")
+        st.info("The reference premium is generated by BSM, not observed in the market.")
 
+    if not heston_on:
+        st.caption("Enable Heston calibration in Analysis settings to calculate its premium.")
     m1, m2, m3, m4, m5, m6 = st.columns(6)
     m1.metric("BSM", f"{ccy}{bsm_p:.4f}")
     m2.metric("Binomial", f"{ccy}{binom_p:.4f}")
     m3.metric("Monte Carlo", f"{ccy}{mc_p:.4f}", f"±{mc_err:.4f}")
     m4.metric("Heston", f"{ccy}{heston_p:.4f}" if not np.isnan(heston_p) else "N/A")
     m5.metric("Merton", f"{ccy}{merton_p:.4f}" if not np.isnan(merton_p) else "N/A")
-    m6.metric("Market", f"{ccy}{market_price:.4f}" if not np.isnan(market_price) else "N/A")
+    m6.metric("Synthetic premium" if is_synth else "Quoted premium", fmt_money(market_price, ccy, 4))
 
-    mnames = ["BSM","Binomial","Monte Carlo","Heston","Merton JD","Market"]
+    mnames = ["BSM","Binomial","Monte Carlo","Heston","Merton JD","Synthetic premium" if is_synth else "Quoted premium"]
     mprices = [bsm_p, binom_p, mc_p,
-                heston_p if not np.isnan(heston_p) else 0,
-                merton_p if not np.isnan(merton_p) else 0,
-                market_price if not np.isnan(market_price) else 0]
+                heston_p if np.isfinite(heston_p) else None,
+                merton_p if np.isfinite(merton_p) else None,
+                market_price if np.isfinite(market_price) else None]
     colors = [PALETTE["primary"], PALETTE["secondary"], PALETTE["success"],
                PALETTE["warning"], PALETTE["danger"], PALETTE["muted"]]
 
     fig_b = go.Figure()
     fig_b.add_trace(go.Bar(
         x=mnames, y=mprices, marker=dict(color=colors, line=dict(color="#0b0f1a", width=1)),
-        text=[f"{ccy}{v:.4f}" for v in mprices], textposition="outside",
+        text=[fmt_money(v, ccy, 4) if v is not None else "" for v in mprices], textposition="outside",
         hovertemplate="<b>%{x}</b><br>Price: %{text}<extra></extra>",
     ))
     if not np.isnan(market_price):
         fig_b.add_hline(y=float(market_price), line_dash="dash",
-                         annotation_text="Market Mid", annotation_position="right")
+                         annotation_text="Synthetic reference" if is_synth else "Quote (mid or last)", annotation_position="right")
     apply_pro_style(fig_b, "Pricing Model Comparison", 400, show_legend=False)
     fig_b.update_yaxes(title_text=f"Price ({ccy})")
     st.plotly_chart(fig_b, use_container_width=True, theme="streamlit")
 
     # IV Smile
     if not chain.empty:
-        st.markdown("### Implied Volatility Smile")
+        st.markdown("### Scenario volatility profile" if is_synth else "### Implied Volatility Smile")
         smile = []
         for _, rr in chain[chain["type"]==option_type].iterrows():
             mp2 = rr.get(pc_col, np.nan)
@@ -2051,20 +2470,19 @@ elif section == "📊 Pricing & Volatility":
                 line=dict(color=PALETTE["primary"], width=2.5),
                 marker=dict(size=8, color=PALETTE["primary"])
             ), secondary_y=False)
-            fig_sm.add_trace(go.Bar(
-                x=sdf["moneyness"], y=sdf["oi"], name="Open Interest",
-                marker=dict(color=PALETTE["secondary"], opacity=0.3)
-            ), secondary_y=True)
+            if not is_synth and sdf["oi"].notna().any():
+                fig_sm.add_trace(go.Bar(x=sdf["moneyness"],y=sdf["oi"],name="Open Interest",
+                                 marker=dict(color=PALETTE["secondary"],opacity=.3)),secondary_y=True)
             fig_sm.add_vline(x=1.0, line_dash="dash", line_color=PALETTE["accent"],
                               annotation_text="ATM")
             fig_sm.update_yaxes(title_text="Implied Vol", tickformat=".0%", secondary_y=False)
             fig_sm.update_yaxes(title_text="Open Interest", secondary_y=True)
             fig_sm.update_xaxes(title_text="Moneyness (K/S)")
-            apply_pro_style(fig_sm, "IV Smile with Open Interest Overlay", 420)
+            apply_pro_style(fig_sm, "Synthetic profile (model-generated)" if is_synth else "IV smile / open interest", 370)
             st.plotly_chart(fig_sm, use_container_width=True, theme="streamlit")
 
-elif section == "🏛️ Greeks":
-    st.markdown('<div class="qe-section">🏛️ Risk Sensitivities (Greeks)</div>',
+elif section == "Greeks":
+    st.markdown('<div class="qe-section">Risk Sensitivities (Greeks)</div>',
                   unsafe_allow_html=True)
 
     g1, g2, g3, g4, g5 = st.columns(5)
@@ -2102,8 +2520,8 @@ elif section == "🏛️ Greeks":
     apply_pro_style(fig_gk, "Greeks vs Spot Price", 550, show_legend=False)
     st.plotly_chart(fig_gk, use_container_width=True, theme="streamlit")
 
-elif section == "🌐 Volatility Surface":
-    st.markdown('<div class="qe-section">🌐 Volatility Surface</div>', unsafe_allow_html=True)
+elif section == "Volatility Surface":
+    st.markdown('<div class="qe-section">Volatility Surface</div>', unsafe_allow_html=True)
 
     sel_exp = exps_all[:min(surf_exp, len(exps_all))]
     with st.spinner("Building surface..."):
@@ -2119,28 +2537,31 @@ elif section == "🌐 Volatility Surface":
         col_vals = np.array([float(c) for c in pivot.columns])
         closest = float(col_vals[np.argmin(np.abs(col_vals-strike))])
 
-        fig_sf = go.Figure(go.Heatmap(
-            z=pivot.values,
-            x=[float(k) for k in pivot.columns],
-            y=pivot.index.tolist(),
-            colorscale=[[0, "#1e1b4b"],[0.25,"#312e81"],[0.5,"#6366f1"],
-                         [0.75,"#22d3ee"],[1,"#10b981"]],
-            colorbar=dict(title="IV", tickformat=".0%", thickness=15, len=0.75),
-            hovertemplate="Strike: %{x}<br>Expiry: %{y}<br>IV: %{z:.2%}<extra></extra>",
-        ))
-        fig_sf.add_vline(x=closest, line_dash="dash",
-                          annotation_text=f"K={strike:.0f}")
-        fig_sf.update_xaxes(title="Strike")
-        fig_sf.update_yaxes(title="Expiry")
-        apply_pro_style(fig_sf, "Implied Volatility Surface", 480, show_legend=False)
-        st.plotly_chart(fig_sf, use_container_width=True, theme="streamlit")
+        surface_view=st.radio("Surface view",["Heatmap","3D surface"],horizontal=True,key="surface_view")
+        if surface_view=="3D surface":
+            # Numeric maturities allow plotting the true spacing between returned expiries.
+            maturity=[max((date.fromisoformat(e)-date.today()).days,1) for e in pivot.index]
+            fig_sf=go.Figure(go.Surface(x=[float(k) for k in pivot.columns],y=maturity,z=pivot.values,
+                                      colorscale="Teal",connectgaps=False,colorbar=dict(title="IV",tickformat=".0%"),
+                                      hovertemplate="Strike: %{x}<br>Days: %{y}<br>IV: %{z:.2%}<extra></extra>"))
+            fig_sf.update_layout(scene=dict(xaxis_title="Strike",yaxis_title="Days to maturity",
+                                           zaxis=dict(title="Annualised volatility",tickformat=".0%")))
+        else:
+            fig_sf=go.Figure(go.Heatmap(z=pivot.values,x=[float(k) for k in pivot.columns],y=pivot.index.tolist(),
+                                      colorscale="Teal",colorbar=dict(title="IV",tickformat=".0%",thickness=15),
+                                      hovertemplate="Strike: %{x}<br>Expiry: %{y}<br>IV: %{z:.2%}<extra></extra>"))
+            fig_sf.add_vline(x=closest,line_dash="dash",annotation_text=f"K={strike:.0f}")
+            fig_sf.update_xaxes(title="Strike");fig_sf.update_yaxes(title="Expiry")
+        apply_pro_style(fig_sf,"Synthetic volatility profile (model-generated)" if is_synth else "Implied volatility surface",420,False)
+        st.plotly_chart(fig_sf,use_container_width=True,theme="streamlit")
+        st.caption("Only returned or explicitly modelled strikes and maturities are plotted. Missing grid points are not extrapolated.")
 
         # Term structure
-        st.markdown("### ATM Volatility Term Structure")
+        st.markdown("### Synthetic term structure" if is_synth else "### ATM Volatility Term Structure")
         term_rows = []
         for e2 in sel_exp:
             try:
-                t2 = max((datetime.strptime(e2,"%Y-%m-%d")-datetime.now()).days,1)/365
+                t2 = max((date.fromisoformat(e2)-date.today()).days,1)/365
             except Exception:
                 continue
             c2 = chains_all.get(e2, pd.DataFrame())
@@ -2161,7 +2582,7 @@ elif section == "🌐 Volatility Surface":
                 x=tdf["days"], y=tdf["atm_iv"], mode="lines+markers",
                 line=dict(color=PALETTE["primary"], width=3),
                 marker=dict(size=12, color=PALETTE["primary"]),
-                fill="tozeroy", fillcolor="rgba(99,102,241,0.1)",
+                fill="tozeroy", fillcolor="rgba(13,148,136,0.1)",
                 hovertemplate="Days: %{x:.0f}<br>ATM IV: %{y:.2%}<extra></extra>",
             ))
             if not np.isnan(h_vol):
@@ -2170,11 +2591,11 @@ elif section == "🌐 Volatility Surface":
                                   annotation_text=f"Hist Vol {h_vol:.1%}")
             fig_ts.update_yaxes(title="ATM Implied Vol", tickformat=".0%")
             fig_ts.update_xaxes(title="Days to Expiry")
-            apply_pro_style(fig_ts, "ATM IV Term Structure", 380, show_legend=False)
+            apply_pro_style(fig_ts, "Scenario term structure" if is_synth else "ATM IV Term Structure", 350, show_legend=False)
             st.plotly_chart(fig_ts, use_container_width=True, theme="streamlit")
 
-elif section == "🔮 Forecasting":
-    st.markdown('<div class="qe-section">🔮 Volatility Forecasting Models</div>',
+elif section == "Forecasting":
+    st.markdown('<div class="qe-section">Volatility Forecasting Models</div>',
                   unsafe_allow_html=True)
 
     # Model comparison
@@ -2183,8 +2604,8 @@ elif section == "🔮 Forecasting":
         "EWMA (λ=0.94)": e_vol,
         "GARCH(1,1)": g_vol,
         "XGBoost ML": x_vol,
-        "Model-Free IV": mfiv,
-        "Market IV": iv,
+        "Model-Free IV": mfiv if not is_synth else np.nan,
+        ("Synthetic implied vol" if is_synth else "Market IV"): iv,
     }
     fc_valid = {k:v for k,v in forecasts.items() if v is not None and not np.isnan(v)}
 
@@ -2250,16 +2671,16 @@ elif section == "🔮 Forecasting":
     sk2.metric("Excess Kurtosis", f"{kurt:.4f}", "Heavy tails" if kurt > 1 else "Normal-ish")
     sk3.metric("Sample Size", f"{len(ret_c):,} days")
 
-elif section == "🎨 Strategies":
-    st.markdown('<div class="qe-section">🎨 Multi-Leg Strategy Builder</div>', unsafe_allow_html=True)
+elif section == "Strategies":
+    st.markdown('<div class="qe-section">Multi-Leg Strategy Builder</div>', unsafe_allow_html=True)
 
     sc1, sc2, sc3 = st.columns([2,1,1])
     with sc1:
         sname = st.selectbox("Strategy", list(STRATEGIES.keys()))
     with sc2:
-        svol = st.slider("Vol (%)", 5, 150, int(vol_fp*100)) / 100
+        svol = st.slider("Vol (%)", 5, 150, min(150, max(5, int(vol_fp*100)))) / 100
     with sc3:
-        stau = st.slider("Days", 7, 365, max(7, int(tau*365)))
+        stau = st.slider("Days", 7, 365, min(365, max(7, int(tau*365))))
 
     sr2, pnl2, nprem, linfo, bes, maxp, maxl = strategy_payoff(
         sname, spot, rate, div_yield, svol, stau/365)
@@ -2293,8 +2714,8 @@ elif section == "🎨 Strategies":
     apply_pro_style(fig_p, f"{sname} — Payoff at Expiry", 480)
     st.plotly_chart(fig_p, use_container_width=True, theme="streamlit")
 
-elif section == "🛡️ Hedging":
-    st.markdown('<div class="qe-section">🛡️ Delta-Hedge Simulation</div>', unsafe_allow_html=True)
+elif section == "Hedging":
+    st.markdown('<div class="qe-section">Delta-Hedge Simulation</div>', unsafe_allow_html=True)
 
     path = simulate_gbm_path(spot, rate, div_yield, vol_fp, tau, 60, seed=7)
     hlog, fpnl = simulate_delta_hedge(path, strike, rate, div_yield, vol_fp,
@@ -2308,7 +2729,7 @@ elif section == "🛡️ Hedging":
                             subplot_titles=("Simulated Spot Path", "Delta Over Time"),
                             vertical_spacing=0.10)
     fig_h.add_trace(go.Scatter(y=hlog["spot"], line=dict(color=PALETTE["primary"], width=2),
-                                 fill="tozeroy", fillcolor="rgba(99,102,241,0.1)",
+                                 fill="tozeroy", fillcolor="rgba(13,148,136,0.1)",
                                  showlegend=False), row=1, col=1)
     fig_h.add_hline(y=float(strike), line_dash="dash", line_color=PALETTE["warning"],
                      annotation_text="Strike", row=1, col=1)
@@ -2344,8 +2765,8 @@ elif section == "🛡️ Hedging":
     dc3.metric("Best", f"{ccy}{parr.max():.4f}")
     dc4.metric("Worst", f"{ccy}{parr.min():.4f}")
 
-elif section == "📦 Futures":
-    st.markdown('<div class="qe-section">📦 Futures & Forward Analysis</div>', unsafe_allow_html=True)
+elif section == "Futures":
+    st.markdown('<div class="qe-section">Futures & Forward Analysis</div>', unsafe_allow_html=True)
 
     fc1, fc2, fc3 = st.columns(3)
     fc1.metric("Spot", f"{ccy}{spot:,.2f}")
@@ -2364,7 +2785,7 @@ elif section == "📦 Futures":
                                   mode="lines+markers",
                                   line=dict(color=PALETTE["primary"], width=3),
                                   marker=dict(size=10, color=PALETTE["primary"]),
-                                  fill="tozeroy", fillcolor="rgba(99,102,241,0.1)"))
+                                  fill="tozeroy", fillcolor="rgba(13,148,136,0.1)"))
     fig_fc.add_hline(y=float(spot), line_dash="dot",
                       annotation_text=f"Spot {ccy}{spot:.2f}")
     if mkt_fut > 0:
@@ -2379,7 +2800,9 @@ elif section == "📦 Futures":
                                      h_vol, trend, strike/spot, int(tau*365), pcr_oi)
     fv_sig, fn_notes, _ = rec_futures(spot, fwd, mkt_fut, rate, div_yield, trend, tau, ccy)
 
-    st.markdown("### Trading Signals")
+    if is_synth:
+        ov, on_notes = "SIMULATED ONLY", ["Live option quotes unavailable; no market-based option signal."]
+    st.markdown("### Model-based research signals")
     fv1, fv2 = st.columns(2)
     with fv1:
         st.markdown(f"**📊 Options:** {ov}")
@@ -2390,8 +2813,8 @@ elif section == "📦 Futures":
         for n in fn_notes:
             st.markdown(f"- {n}")
 
-elif section == "⚠️ Risk":
-    st.markdown('<div class="qe-section">⚠️ Value-at-Risk & Stress Testing</div>',
+elif section == "Risk":
+    st.markdown('<div class="qe-section">Value-at-Risk & Stress Testing</div>',
                   unsafe_allow_html=True)
 
     if var_dict:
@@ -2400,6 +2823,22 @@ elif section == "⚠️ Risk":
         r2.metric(f"Param CVaR", f"{ccy}{var_dict['param_cvar']:,.0f}")
         r3.metric(f"Hist VaR", f"{ccy}{var_dict['hist_var']:,.0f}")
         r4.metric(f"Hist CVaR", f"{ccy}{var_dict['hist_cvar']:,.0f}")
+
+    st.caption(f"VaR / Expected Shortfall: one-day underlying return exposure, notional {fmt_money(pos_val,ccy,0)}, confidence {var_conf:.0%}.")
+    st.subheader("Custom option scenario")
+    shock_col, vol_col, time_col = st.columns(3)
+    spot_shock = shock_col.slider("Underlying move (%)", -30, 30, 0, key="custom_spot")/100
+    vol_shock = vol_col.slider("Volatility shift (percentage points)", -30, 50, 0, key="custom_vol")/100
+    elapsed = time_col.slider("Days elapsed", 0, max(1, int(tau*365)), 0, key=f"custom_days_{expiry}")
+    new_spot = spot*(1+spot_shock)
+    new_vol = max(.0001,vol_fp+vol_shock)
+    new_tau = max(0,tau-elapsed/365)
+    new_price = bsm_price(new_spot,strike,rate,div_yield,new_vol,new_tau,option_type)
+    p1,p2,p3 = st.columns(3)
+    p1.metric("Scenario underlying",fmt_money(new_spot,ccy))
+    p2.metric("Scenario option price",fmt_money(new_price,ccy,4))
+    p3.metric("P&L per option unit",fmt_money(new_price-bsm_p,ccy,4))
+    st.caption("BSM repricing of one long option, before fees or contract multiplier. Volatility floor: 0.01%.")
 
     st.markdown("### Stress Test Scenarios")
     sc_dict = stress_test(spot, strike, rate, div_yield, vol_fp, tau, greeks, option_type)
@@ -2420,8 +2859,8 @@ elif section == "⚠️ Risk":
 
     st.dataframe(sdf, use_container_width=True, hide_index=True)
 
-elif section == "🔁 Backtest":
-    st.markdown('<div class="qe-section">🔁 Walk-Forward Backtest</div>', unsafe_allow_html=True)
+elif section == "Backtest":
+    st.markdown('<div class="qe-section">Walk-Forward Backtest</div>', unsafe_allow_html=True)
 
     bt_thr = st.slider("Vol threshold (%)", 5, 30, 15) / 100
     with st.spinner("Running adaptive backtest..."):
@@ -2468,19 +2907,21 @@ elif section == "🔁 Backtest":
             x=btdf["window"], y=btdf["cum_pnl"], mode="lines+markers",
             line=dict(color=PALETTE["primary"], width=3),
             marker=dict(size=12, color=PALETTE["primary"]),
-            fill="tozeroy", fillcolor="rgba(99,102,241,0.15)",
+            fill="tozeroy", fillcolor="rgba(13,148,136,0.15)",
         ))
         fig_cum.add_hline(y=0.0, line_dash="dash", opacity=0.5)
         apply_pro_style(fig_cum, "Cumulative Backtest P&L", 320, show_legend=False)
         st.plotly_chart(fig_cum, use_container_width=True, theme="streamlit")
 
-elif section == "📋 Report":
-    st.markdown('<div class="qe-section">📋 Comprehensive Analysis Report</div>',
+elif section == "Report":
+    st.markdown('<div class="qe-section">Comprehensive Analysis Report</div>',
                   unsafe_allow_html=True)
 
     ov2, on_notes2, _ = rec_options(iv, g_vol if not np.isnan(g_vol) else e_vol,
                                         h_vol, trend, strike/spot if spot else 1,
                                         int(tau*365), pcr_oi)
+    if is_synth:
+        ov2, on_notes2 = "SIMULATED — no market option quote", ["Synthetic model output; not an observed market premium or signal."]
     fv2, fn_notes2, _ = rec_futures(spot, fwd, 0.0, rate, div_yield, trend, tau, ccy)
 
     btdf2, _ = walk_forward_backtest(hist, vol_threshold=0.15)
@@ -2489,17 +2930,15 @@ elif section == "📋 Report":
 
     rd = {
         "ticker": ticker_input, "ccy": ccy, "spot": spot,
-        "rate": rate, "div_yield": div_yield,
+        "rate": rate, "div_yield": div_yield, "rate_source":rate_source,"div_source":div_source,
         "strike": strike, "tau": tau, "option_type": option_type,
-        "data_source": f"{rt_src} | Options: {opt_src}",
+        "data_source": f"{rt_src} | Options: {opt_src} | Retrieved: {fetch_time} | History: {hist_src} | Rate: {rate_source} | Dividend: {div_source}",
         "pos_val": pos_val, "var_conf": var_conf,
         "volatility": {"hist":h_vol,"ewma":e_vol,"garch":g_vol,
-                         "xgb":x_vol,"iv":iv,"mfiv":mfiv},
+                         "xgb":x_vol,"iv":market_iv,"mfiv":mfiv if not is_synth else np.nan},
         "pricing": {"bsm":bsm_p,"binom":binom_p,"mc":mc_p,"mc_se":mc_err,
                       "mc_paths":n_mc,
-                      "heston":heston_p if not np.isnan(heston_p) else 0,
-                      "merton":merton_p if not np.isnan(merton_p) else 0,
-                      "market":market_price if not np.isnan(market_price) else 0},
+                      "heston":heston_p, "merton":merton_p, "market":quote_value},
         "greeks": greeks, "risk": var_dict,
         "futures": {"theoretical":fwd,"carry":rate-div_yield},
         "backtest": {"df":btdf2,"perf_stats":ps2},
@@ -2515,10 +2954,34 @@ elif section == "📋 Report":
                         file_name=f"QUANT_EDGE_{ticker_input}_{datetime.now().strftime('%Y%m%d_%H%M')}.md",
                         mime="text/markdown", type="primary")
 
-    with st.expander("📄 View Report Preview", expanded=True):
+    pricing_df = pd.DataFrame({"Model": ["BSM", "Binomial", "Monte Carlo", "Heston", "Merton"],
+                               "Premium": [bsm_p, binom_p, mc_p, heston_p, merton_p]})
+    pdf_bytes = build_snapshot_pdf(dashboard_export, pricing_df, greeks, var_dict, rd["data_source"], ccy)
+    st.download_button("Download analytics snapshot (.pdf)",pdf_bytes,
+                       file_name=f"QUANT_EDGE_{ticker_input}.pdf",mime="application/pdf")
+    workbook = io.BytesIO()
+    with pd.ExcelWriter(workbook, engine="openpyxl") as writer:
+        dashboard_export.to_excel(writer, sheet_name="Snapshot", index=False)
+        pricing_df.to_excel(writer, sheet_name="Pricing", index=False)
+        pd.DataFrame([greeks]).to_excel(writer, sheet_name="Greeks", index=False)
+        pd.DataFrame([var_dict]).to_excel(writer, sheet_name="Underlying risk", index=False)
+        pd.DataFrame(sc_dict).T.to_excel(writer, sheet_name="Stress scenarios")
+        btdf2.to_excel(writer, sheet_name="Backtest", index=False)
+        from openpyxl.styles import Font, PatternFill
+        from openpyxl.utils import get_column_letter
+        for ws in writer.sheets.values():
+            ws.freeze_panes = "A2"
+            for cell in ws[1]:
+                cell.fill = PatternFill("solid", fgColor="0F172A")
+                cell.font = Font(color="FFFFFF", bold=True)
+            for idx,col in enumerate(ws.columns,1):
+                ws.column_dimensions[get_column_letter(idx)].width = min(65,max(14,max(len(str(c.value or "")) for c in col)+3))
+    st.download_button("Download analysis workbook (.xlsx)", workbook.getvalue(),
+                       file_name=f"QUANT_EDGE_{ticker_input}.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    with st.expander("View report preview", expanded=True):
         st.markdown(rpt)
 
-    save_snapshot(ticker_input, spot, iv if not np.isnan(iv) else None,
-                   h_vol, e_vol, g_vol, rate, div_yield, ov2, fv2, rt_src)
+    # History is explicit and session-isolated; no automatic report-view writes to shared SQLite.')
 
     st.info("⚠️ Educational tool only. Not financial advice.")

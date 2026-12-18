@@ -1,11 +1,14 @@
-streamlit>=1.30
+streamlit>=1.45,<2
 yfinance>=0.2.40
 scipy>=1.11
 numpy>=1.26
-pandas>=2.0
+pandas>=2.0,<3
 plotly>=5.20
 arch>=6.2
 scikit-learn>=1.4
 requests>=2.31
 openpyxl>=3.1
-streamlit-theme
+xgboost-cpu>=2.1; platform_system == "Linux"
+xgboost>=2.1; platform_system != "Linux"
+reportlab>=4.0
+beautifulsoup4>=4.11
